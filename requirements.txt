@@ -1,0 +1,9 @@
+# Bezpośrednie zależności web_gateway.py (pip install -r requirements.txt)
+ddgs==9.16.1
+fastapi==0.167.0
+httpx==0.29.0
+httpx2==2.18.1
+mcp==2.3.0
+trafilatura==2.4.0
+PyYAML==6.0.4
+uvicorn==0.56.0

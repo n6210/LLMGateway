@@ -15,7 +15,7 @@ import httpx
 import httpx2
 import trafilatura
 import yaml
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from mcp import ClientSession, StdioServerParameters
@@ -229,37 +229,33 @@ async def openai_models():
 
 @app.get("/api/tags")
 async def ollama_tags():
-    """Zwraca połączoną listę modeli z obu serwerów w natywnym formacie Ollamy (/api/tags)."""
+    """Zwraca połączoną listę modeli ze wszystkich backendów w natywnym formacie Ollamy (/api/tags)."""
     models_out = []
     async with httpx.AsyncClient(timeout=5.0) as client:
-        ocfg = CFG.get("backends", {}).get("ollama", {})
-        if ocfg:
+        for bname, bcfg in CFG.get("backends", {}).items():
+            prefix = bcfg.get("prefix", "")
             try:
-                native = ocfg.get("native_url", "http://192.168.10.2:11434").rstrip("/")
-                r = await client.get(f"{native}/api/tags")
-                for m in r.json().get("models", []):
-                    prefixed = f"{ocfg.get('prefix', '')}{m['name']}"
-                    models_out.append({**m, "name": prefixed, "model": prefixed})
+                if bcfg.get("type") == "ollama":
+                    native = bcfg.get("native_url", "http://127.0.0.1:11434").rstrip("/")
+                    r = await client.get(f"{native}/api/tags")
+                    for m in r.json().get("models", []):
+                        prefixed = f"{prefix}{m['name']}"
+                        models_out.append({**m, "name": prefixed, "model": prefixed})
+                else:
+                    r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
+                    for m in r.json().get("data", []):
+                        prefixed = f"{prefix}{m['id']}"
+                        created = m.get("created") or 0
+                        models_out.append({
+                            "name": prefixed,
+                            "model": prefixed,
+                            "modified_at": datetime.fromtimestamp(created, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                            "size": m.get("parameters_size") or 0,
+                            "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
+                            "details": gguf_details(prefixed),
+                        })
             except Exception as exc:
-                log.debug("Ollama unreachable for /api/tags: %s", exc)
-
-        lcfg = CFG.get("backends", {}).get("llamacpp", {})
-        if lcfg:
-            try:
-                r = await client.get(f"{lcfg['base_url'].rstrip('/')}/models")
-                for m in r.json().get("data", []):
-                    prefixed = f"{lcfg.get('prefix', '')}{m['id']}"
-                    created = m.get("created") or 0
-                    models_out.append({
-                        "name": prefixed,
-                        "model": prefixed,
-                        "modified_at": datetime.fromtimestamp(created, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-                        "size": m.get("parameters_size") or 0,
-                        "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
-                        "details": gguf_details(prefixed),
-                    })
-            except Exception as exc:
-                log.debug("llama.cpp unreachable for /api/tags: %s", exc)
+                log.debug("Backend '%s' unreachable for /api/tags: %s", bname, exc)
 
     return JSONResponse(content={"models": models_out})
 

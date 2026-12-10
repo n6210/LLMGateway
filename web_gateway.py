@@ -281,6 +281,69 @@ async def ollama_show(request: Request):
     })
 
 
+@app.post("/api/web_search")
+async def ollama_web_search(request: Request):
+    """Endpoint zgodny z ollama.com/api/web_search: POST {query, max_results} -> {results: [{title, url, content}]}."""
+    body = await request.json()
+    query = body.get("query") or ""
+    if not query:
+        raise HTTPException(status_code=400, detail="Missing 'query' field")
+    if not CFG.get("search", {}).get("enabled"):
+        raise HTTPException(status_code=404, detail="Search disabled in config")
+    limit = max(1, min(int(body.get("max_results", 5)), 10))
+
+    def _ddg():
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, max_results=limit))
+
+    try:
+        raw = await asyncio.to_thread(_ddg)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Search error: {exc}")
+
+    results = [
+        {"title": r.get("title", ""), "url": r.get("href", ""), "content": r.get("body", "")}
+        for r in raw
+    ]
+    return JSONResponse(content={"results": results})
+
+
+@app.post("/api/web_fetch")
+async def ollama_web_fetch(request: Request):
+    """Endpoint zgodny z ollama.com/api/web_fetch: POST {url} -> {title, content, links}."""
+    body = await request.json()
+    url = body.get("url") or ""
+    if not url:
+        raise HTTPException(status_code=400, detail="Missing 'url' field")
+    if not CFG.get("fetch", {}).get("enabled"):
+        raise HTTPException(status_code=404, detail="Fetch disabled in config")
+    max_chars = CFG.get("fetch", {}).get("max_chars", 12000)
+
+    def _fetch():
+        downloaded = trafilatura.fetch_url(url)
+        if not downloaded:
+            return None
+        meta = trafilatura.extract_metadata(downloaded)
+        markdown = trafilatura.extract(downloaded, output_format="markdown", include_links=True)
+        return (meta.title if meta else None), markdown
+
+    try:
+        out = await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Fetch error: {exc}")
+
+    if not out or not out[1]:
+        raise HTTPException(status_code=422, detail=f"Failed to fetch content from {url}")
+
+    title, markdown = out
+    links = list(dict.fromkeys(re.findall(r"\]\((https?://[^)\s]+)\)", markdown)))
+    return JSONResponse(content={
+        "title": title or "",
+        "content": markdown[:max_chars],
+        "links": links[:100],
+    })
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()

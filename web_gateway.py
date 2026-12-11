@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -29,6 +30,31 @@ __version__ = "1.1.0"
 
 CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
 CFG = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def parse_allowed_ips() -> list[tuple[ipaddress._BaseNetwork, str]]:
+    """Parsuje listę `server.allowed_ips` w formacie "IP # komentarz".
+
+    Komentarz (np. nazwa komputera lub użytkownika) jest documentacyjny —
+    trafia do loga startowym. Akceptujemy pojedyncze IP oraz sieci CIDR.
+    Pusta lista (lub brak sekcji) = dostęp dla wszystkich.
+    """
+    out = []
+    for entry in CFG.get("server", {}).get("allowed_ips") or []:
+        ip_part, _, comment = str(entry).partition("#")
+        ip_part = ip_part.strip()
+        if not ip_part:
+            continue
+        try:
+            net = ipaddress.ip_network(ip_part, strict=False)
+        except ValueError:
+            log.warning("allowed_ips: nieprawidłowy IP/CIDR — %r (pominięto)", entry)
+            continue
+        out.append((net, comment.strip()))
+    return out
+
+
+ALLOWED_IPS = parse_allowed_ips()
 
 mcp_sessions: dict[str, ClientSession] = {}
 mcp_tool_map: dict[str, tuple[str, str]] = {}
@@ -150,6 +176,11 @@ async def lifespan(app: FastAPI):
             log.warning("Failed to connect MCP '%s': %s", srv_name, exc)
 
     gateway_tools = tools
+    if ALLOWED_IPS:
+        for net, comment in ALLOWED_IPS:
+            log.info("dozwolone IP: %s%s", net, f" ({comment})" if comment else "")
+    else:
+        log.info("allowed_ips: pusta lista — dostęp dla wszystkich IP")
     log.info("LLMGateway v%s — gotowe, %d narzędzi serwera, port %d", __version__, len(gateway_tools), CFG["server"].get("port", 4000))
     try:
         yield
@@ -158,6 +189,24 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def ip_allowlist_middleware(request: Request, call_next):
+    """Odrzuca żądania z IP spoza listy `server.allowed_ips` (pusta lista = dostęp dla wszystkich)."""
+    if ALLOWED_IPS:
+        client_ip = request.client.host if request.client else ""
+        try:
+            addr = ipaddress.ip_address(client_ip)
+        except ValueError:
+            addr = None
+        if addr is None or not any(addr in net for net, _ in ALLOWED_IPS):
+            log.warning("403 — IP %s nie w allowed_ips (%s)", client_ip or "brak", request.url.path)
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"code": 403, "message": f"IP {client_ip or 'unknown'} not allowed"}},
+            )
+    return await call_next(request)
 
 
 async def run_gateway_tool(name: str, args_str: str) -> str:

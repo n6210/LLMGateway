@@ -85,6 +85,10 @@ server:
   host: "0.0.0.0"
   port: 4000
   max_tool_iterations: 6        # ile kroków tool loop na jedno żądanie
+  allowed_ips:                  # allowlista: "IP # komentarz"
+    - "127.0.0.1 # lokalny opencode"
+    # - "192.168.1.15 # laptop"
+    # - "192.168.1.0/24 # sieć LAN"
 
 backends:
   llamacpp1:
@@ -124,6 +128,11 @@ mcp_servers:
 - **mcp_servers** — narzędzia serwerów MCP trafiają do żądania jako
   `srv_<nazwa-serwera>_<nazwa-narzędzia>`. Połączenia są nawiązywane przy
   starcie; awaria jednego serwera nie wywraca bramy (warning w logach).
+- **allowed_ips** — allowlista dostępu w formacie `"IP # komentarz"`
+  (komentarz = nazwa komputera/użytkownika, trafia do loga startowego).
+  Akceptowane są pojedyncze IP i sieci CIDR. Żądanie z IP spoza listy
+  dostaje `403`. **Pusta lista lub brak sekcji = dostęp dla wszystkich**
+  (docker/serwer publiczny: ustaw host `0.0.0.0` i uzupełnij listę).
 - Ścieżka konfigu: `config.yaml` obok skryptu, nadpisywana jest zmienną
   środowiskową `GATEWAY_CONFIG=/sciezka/config.yaml`.
 

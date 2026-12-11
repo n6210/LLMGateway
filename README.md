@@ -174,8 +174,12 @@ Modele pojawią się jako `ollama/llamaL/<model>`, `ollama/llamaR/<model>`,
 
 Uwagi:
 
-- `capabilities` dla backendów GGUF: `["completion", "tools"]` — modele
-  embeddingowe (bez „completion”) są poprawnie odfiltrowane.
+- `capabilities` dla backendów GGUF: `["completion", "tools", "thinking"]` —
+  modele embeddingowe (bez „completion”) są poprawnie odfiltrowane, a
+  `/api/show` deklaruje poziomy myślenia `[false, low, medium, high]`
+  (domyślnie `medium`). llama.cpp akceptuje parametr `think` dla każdego
+  modelu: modele bez wsparcia po prostu ignorują parametr (bez błędu), a
+  backend Ollamy przekazuje natywne metadane `thinking` 1:1 (np. `xhigh`).
 - llama.cpp z `--sleep-idle-seconds 30`: modele pozostają na liście, ale
   pierwsze żądanie po uśpieniu jest wolniejsze (wybudzenie).
 - Natywny `websearch` w opencode nie ma providera `ollama` (exa, firecrawl,

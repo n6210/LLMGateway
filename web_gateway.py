@@ -285,7 +285,8 @@ async def ollama_show(request: Request):
     return JSONResponse(content={
         "modelfile": f"FROM {target_model}",
         "details": gguf_details(target_model),
-        "capabilities": ["completion", "tools"],
+        "capabilities": ["completion", "tools", "thinking"],
+        "thinking": {"values": [False, "low", "medium", "high"], "default": "medium"},
     })
 
 

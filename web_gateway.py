@@ -286,7 +286,7 @@ async def ollama_show(request: Request):
         "modelfile": f"FROM {target_model}",
         "details": gguf_details(target_model),
         "capabilities": ["completion", "tools", "thinking"],
-        "thinking": {"values": [False, "low", "medium", "high"], "default": "medium"},
+        "thinking": {"values": [False, "low", "high", "xhigh"], "default": "high"},
     })
 
 
@@ -364,6 +364,10 @@ async def chat_completions(request: Request):
     _, base_url, target_model = resolve_backend(raw_model)
     chat_url = f"{base_url}/chat/completions"
     max_iter = CFG["server"].get("max_tool_iterations", 6)
+
+    # Uwaga: `reasoning_effort` przechodzi 1:1 — serwery llama.cpp (nowsze buildy)
+    # akceptują go natywnie (wartości zależą od szablonu chat, np. low/high/xhigh/off),
+    # podobnie jak Ollama. Nie tłumaczymy na `think`.
 
     client_tools = body.get("tools") or []
     existing_names = {t.get("function", {}).get("name") for t in client_tools}

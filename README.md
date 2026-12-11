@@ -174,12 +174,43 @@ Modele pojawią się jako `ollama/llamaL/<model>`, `ollama/llamaR/<model>`,
 
 Uwagi:
 
-- `capabilities` dla backendów GGUF: `["completion", "tools", "thinking"]` —
-  modele embeddingowe (bez „completion”) są poprawnie odfiltrowane, a
-  `/api/show` deklaruje poziomy myślenia `[false, low, medium, high]`
-  (domyślnie `medium`). llama.cpp akceptuje parametr `think` dla każdego
-  modelu: modele bez wsparcia po prostu ignorują parametr (bez błędu), a
-  backend Ollamy przekazuje natywne metadane `thinking` 1:1 (np. `xhigh`).
+- Myślenie (reasoning):
+  - `/api/show` dla backendów GGUF deklaruje `thinking`
+    `[false, low, high, xhigh]` (domyślnie `high`); backend Ollamy
+    przekazuje natywne metadane 1:1.
+  - Parametr `reasoning_effort` (format OpenAI) przechodzi przez bramę
+    1:1 — zarówno serwery llama.cpp (nowsze buildy), jak i Ollama
+    akceptują go natywnie. `off` wyłącza rozumowanie deterministycznie.
+    **Dostępne poziomy zależą od szablonu chat danego modelu** — np. Qwen4
+    na llama.cpp przyjmuje `low`/`high`/`xhigh` (`medium` → błąd 400,
+    `extra-high` → błąd szablonu), więc listę warto zweryfikować
+    (`curl .../v1/chat/completions` z daną wartością).
+  - opencode włącza poziomy myślenia (`/thinking`) tylko dla modeli,
+    którym ręcznie zdefiniowano `capabilities.reasoning` w
+    `opencode.json` — discovery z `/api/show` tego nie robi
+    (znany limitation, opencode #47359). Przykład:
+
+    ```jsonc
+    "providers": {
+      "ollama": {
+        "models": {
+          "llamaR/ggml-org/Qwen4-35B-A3B-GGUF:Q8_0": {
+            "capabilities": {
+              "reasoning": {
+                "supported": true,
+                "effort": ["low", "high", "xhigh"],
+                "toggle": true
+              }
+            }
+          }
+        }
+      }
+    }
+    ```
+
+    Lista `effort` decyduje, jakie poziomy pokaże `/thinking`
+    (warianty `low`/`high`/`xhigh`); `toggle: true` pozwala je wyłączać.
+    Modele z samym `toggle` (bez `effort`) wariantów nie otrzymają.
 - llama.cpp z `--sleep-idle-seconds 30`: modele pozostają na liście, ale
   pierwsze żądanie po uśpieniu jest wolniejsze (wybudzenie).
 - Natywny `websearch` w opencode nie ma providera `ollama` (exa, firecrawl,

@@ -1,22 +1,21 @@
+# Skopiuj ten plik do config.yaml i uzupełnij wartości:
+#   cp config.yaml.example config.yaml
+
 server:
   host: "0.0.0.0"
   port: 4000
   max_tool_iterations: 6
 
 backends:
-  llamacpp1:
+  llamacpp:
     type: "openai"
-    base_url: "http://127.0.0.1:9931/v1"
-    prefix: "llamaL/"
-  llamacpp2:
-    type: "openai"
-    base_url: "http://127.0.0.1:9932/v1"
-    prefix: "llamaR/"
+    base_url: "http://ADRES_LLAMACPP:9931/v1"  # np. http://192.168.1.10:9931/v1
+    prefix: "llama/"
   ollama:
     type: "ollama"
-    base_url: "http://127.0.0.1:11434/v1"
-    native_url: "http://127.0.0.1:11434"
-    prefix: "ollamaR/"
+    base_url: "http://ADRES_OLLAMY:11434/v1"   # np. http://192.168.1.10:11434/v1
+    native_url: "http://ADRES_OLLAMY:11434"
+    prefix: "ollama/"
 
 search:
   enabled: true
@@ -25,7 +24,7 @@ search:
 
 fetch:
   enabled: true
-  max_chars: 12000
+  max_chars: 50000
 
 mcp_servers:
   exa:
@@ -35,4 +34,3 @@ mcp_servers:
     # url: "https://mcp.exa.ai/mcp?exaApiKey=TWOJ_KLUCZ"
     # headers:
     #   x-api-key: "TWOJ_KLUCZ"
-    

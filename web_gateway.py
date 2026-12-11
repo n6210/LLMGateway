@@ -1,4 +1,4 @@
-#!/home/btc/Public/LLMProxy/.venv/bin/python
+#!.venv/bin/python
 
 import asyncio
 import hashlib

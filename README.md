@@ -1,5 +1,7 @@
 # LLMProxy — bramka OpenAI/Ollama dla llama.cpp i Ollama
 
+**Wersja: 1.0.0** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway) · tag `v1.0.0`
+
 Jedno API, wielu backendów. Bramka (FastAPI) agreguje serwery **llama.cpp** i **Ollama**
 pod jeden adres i wystawia je jako:
 
@@ -46,6 +48,7 @@ konfigurowalne, więc można spinąć dowolną liczbę serwerów tego samego typ
 | `/v1/chat/completions` | POST | OpenAI | Chat z automatycznym tool loopem (stream i non-stream) |
 | `/api/web_search` | POST | Ollama-compatible | Wyszukiwanie sieciowe (DDG) |
 | `/api/web_fetch` | POST | Ollama-compatible | Pobranie i ekstrakcja treści strony |
+| `/version` | GET | JSON | Wersja bramki: `{"version": "1.0.0", "name": "LLMGateway"}` |
 
 ### `/api/tags` — wymagane metadane
 

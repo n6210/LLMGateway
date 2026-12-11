@@ -25,6 +25,8 @@ from mcp.client.streamable_http import streamable_http_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
 
+__version__ = "1.0.0"
+
 CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
 CFG = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
 
@@ -148,7 +150,7 @@ async def lifespan(app: FastAPI):
             log.warning("Failed to connect MCP '%s': %s", srv_name, exc)
 
     gateway_tools = tools
-    log.info("Gateway ready with %d total server tools", len(gateway_tools))
+    log.info("LLMGateway v%s — gotowe, %d narzędzi serwera, port %d", __version__, len(gateway_tools), CFG["server"].get("port", 4000))
     try:
         yield
     finally:
@@ -209,6 +211,12 @@ async def stream_upstream(url: str, payload: dict):
         async with client.stream("POST", url, json=payload, timeout=300.0) as resp:
             async for chunk in resp.aiter_bytes():
                 yield chunk
+
+
+@app.get("/version")
+async def version():
+    """Zwraca wersję bramki."""
+    return JSONResponse(content={"version": __version__, "name": "LLMGateway"})
 
 
 @app.get("/v1/models")

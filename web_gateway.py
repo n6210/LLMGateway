@@ -27,7 +27,7 @@ from mcp.client.streamable_http import streamable_http_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
 
@@ -107,7 +107,7 @@ if _PROBLEMS:
     raise SystemExit(1)
 
 
-def parse_allowed_ips() -> list[tuple[ipaddress._BaseNetwork, str]]:
+def parse_allowed_ips() -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str]]:
     """Parsuje listę `server.allowed_ips` w formacie "IP # komentarz".
 
     Komentarz (np. nazwa komputera lub użytkownika) jest documentacyjny —
@@ -563,7 +563,7 @@ async def _json_body(request: Request) -> dict:
 
 def _safe_json(resp: httpx.Response) -> dict:
     """Treść odpowiedzi backendu jako dict; jeśli backend nie zwrócił JSON,
-    pakujemytek w czytelny błąd zamiast nieobsłużonego tracebacku."""
+    pakujemy w czytelny błąd zamiast nieobsłużonego tracebacku."""
     try:
         return resp.json()
     except Exception:

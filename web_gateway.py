@@ -72,11 +72,17 @@ def _validate_config() -> list[str]:
     if server is not None and not isinstance(server, dict):
         problems.append("sekcja 'server' musi być słownikiem")
     elif isinstance(server, dict):
-        if "port" in server and not isinstance(server["port"], int):
+        port = server.get("port")
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
             problems.append("server.port musi być liczbą całkowitą")
         rt = server.get("request_timeout")
-        if rt is not None and rt != 0 and not isinstance(rt, (int, float)):
+        if isinstance(rt, bool):
             problems.append("server.request_timeout musi być liczbą (lub 0 = bez limitu)")
+        elif rt is not None and rt != 0 and not isinstance(rt, (int, float)):
+            problems.append("server.request_timeout musi być liczbą (lub 0 = bez limitu)")
+        mti = server.get("max_tool_iterations")
+        if mti is not None and (isinstance(mti, bool) or not isinstance(mti, int) or mti < 1):
+            problems.append("server.max_tool_iterations musi być liczbą całkowitą ≥ 1")
     mcp = CFG.get("mcp_servers") or {}
     if not isinstance(mcp, dict):
         problems.append("'mcp_servers' musi być słownikiem")

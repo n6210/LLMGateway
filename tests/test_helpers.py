@@ -176,6 +176,32 @@ def test_validate_config_non_dict_mcp_entry(wg, monkeypatch):
     assert any("mcp 'zly'" in p for p in problems)
 
 
+@pytest.mark.parametrize("server, needle", [
+    ({"port": True}, "server.port"),
+    ({"port": "8080"}, "server.port"),
+    ({"request_timeout": True}, "server.request_timeout"),
+    ({"request_timeout": "1800"}, "server.request_timeout"),
+    ({"max_tool_iterations": "5"}, "server.max_tool_iterations"),
+    ({"max_tool_iterations": 0}, "server.max_tool_iterations"),
+    ({"max_tool_iterations": True}, "server.max_tool_iterations"),
+])
+def test_validate_config_server_types(wg, monkeypatch, server, needle):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": server,
+        "backends": {"a": {"base_url": "http://a/v1"}},
+    })
+    problems = wg._validate_config()
+    assert any(needle in p for p in problems)
+
+
+def test_validate_config_server_values_ok(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {"port": 4000, "request_timeout": 0, "max_tool_iterations": 6},
+        "backends": {"a": {"base_url": "http://a/v1"}},
+    })
+    assert wg._validate_config() == []
+
+
 # --- throttle warningu "model bez prefiksu" --------------------------------
 
 def test_no_prefix_warning_is_throttled_per_model(wg, monkeypatch, caplog):

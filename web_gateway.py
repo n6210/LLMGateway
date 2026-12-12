@@ -842,19 +842,8 @@ async def chat_completions(request: Request):
             }
             try:
                 resp = await client.post(chat_url, json=probe, timeout=_gen_timeout())
-            except httpx.TimeoutException as exc:
-                log.warning("backend '%s' nie odpowiedział w czasie: %s", base_url, exc)
-                return JSONResponse(status_code=504, content={"error": {
-                    "code": 504, "type": "timeout",
-                    "message": f"Backend '{base_url}' nie odpowiedział w czasie ({type(exc).__name__}). "
-                               f"Zwiększ server.request_timeout w configu.",
-                }})
             except httpx.HTTPError as exc:
-                log.warning("błąd połączenia z backendem '%s': %s", base_url, exc)
-                return JSONResponse(status_code=502, content={"error": {
-                    "code": 502, "type": "upstream_error",
-                    "message": f"Backend '{base_url}' niedostępny: {type(exc).__name__}: {exc}",
-                }})
+                return _upstream_error(exc, base_url)
             if resp.status_code >= 400:
                 return JSONResponse(content=_safe_json(resp), status_code=resp.status_code)
 

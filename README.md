@@ -126,8 +126,10 @@ mcp_servers:
 - **backendy** — dowolna liczba; routing po prefiksie działa dla każdego
   backendu niezależnie, `/api/tags` iteruje po wszystkich (nazwy backendów
   mogą być dowolne — `llamacpp`, `llamacpp1`, …). Flaga **`enabled: false`**
-  wyłącza dany backend: nie Apareja w `/api/tags`, `/v1/models` ani w
+  wyłącza dany backend: nie pojawia się w `/api/tags`, `/v1/models` ani w
   routingu (domyślnie `true`, więc stare configy działają bez zmian).
+  Flaga **`webui: true`** (dla backendów llama.cpp) wystawia ich wbudowane
+  web UI pod `/ui/<backend>/` — patrz sekcja [Web UI llama.cpp](#web-ui-llamacpp).
 - **mcp_servers** — narzędzia serwerów MCP trafiają do żądania jako
   `srv_<nazwa-serwera>_<nazwa-narzędzia>`. Połączenia są nawiązywane przy
   starcie; awaria jednego serwera nie wywraca bramy (warning w logach).
@@ -229,6 +231,36 @@ Uwagi:
   parallel, tavily, tinyfish). Bramkowy `/api/web_search` mogą użyć
   inni klienci (SDK Ollamy, własne narzędzia) lub plugin
   `opencode-ollama-websearch`.
+
+## Web UI llama.cpp
+
+Nowe buildy `llama-server` mają wbudowane web UI (frontend SvelteKit "Llama
+Chat") serwowane pod `/`. Bramka może je wystawiać przez proxy pod prefiksem,
+dzięki czemu web UI konkretnego backendu otwierasz z jednego miejsca (i pod
+tą samą allowlistą IP):
+
+```yaml
+backends:
+  llamacpp1:
+    type: "openai"
+    base_url: "http://127.0.0.1:9931/v1"
+    prefix: "llamaL/"
+    webui: true        # → http://gateway:4000/ui/llamacpp1/  (lub /ui/llamaL/)
+```
+
+- Identifier w URL to **klucz configu** (`llamacpp1`) **lub prefiks bez `/`**
+  (`llamaL`) — oba działają; klucz configu ma pierwszeństwo.
+- `/ui/<backend>` (bez ukośnika) przekierowuje (307) na `/ui/<backend>/`,
+  żeby względne ścieżki assetów frontendu (`./_app/…`) resolve'owały się
+  od katalogu `/ui/<backend>/`.
+- Frontend miesza URL-e względne (`./v1/chat/completions` → idą przez
+  prefiks) z bezwzględnymi (`/v1/models`, `/models/load`, `/tokenize`,
+  `/tools`). Te drugie bramka routuje po nagłówku `Referer` strony
+  `/ui/<backend>/`, więc frontend rozmawia z właściwym serwerem (lista modeli
+  w pickerze to modele danego backendu, bez prefiksu bramy).
+- `webui` domyślnie wyłączone; Ollama nie ma tego web UI (zostaw bez flagi).
+- Allowlista IP obowiązuje także dla `/ui/…` (żądania z niedozwolonego IP
+  dostają 403).
 
 ## Jak działa tool loop
 

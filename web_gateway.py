@@ -18,7 +18,8 @@ import trafilatura
 import yaml
 from ddgs import DDGS
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from urllib.parse import urlparse
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -55,6 +56,101 @@ def parse_allowed_ips() -> list[tuple[ipaddress._BaseNetwork, str]]:
 
 
 ALLOWED_IPS = parse_allowed_ips()
+
+# Nagłówki dobrane przy proxy web UI (hop-by-hop + te, które httpx nadpisuje sam)
+_REQ_STRIP_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding", "content-length", "accept-encoding"}
+_RESP_STRIP_HEADERS = {"transfer-encoding", "content-encoding", "content-length", "connection"}
+
+
+def _ip_allowed(client_ip: str) -> bool:
+    """Czy IP przechodzi allowlistę (pusta lista = dostęp dla wszystkich)."""
+    if not ALLOWED_IPS:
+        return True
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return any(addr in net for net, _ in ALLOWED_IPS)
+
+
+def _find_webui_backend(name: str) -> str | None:
+    """Klucz configu backendu dla identifiera z URL-a `/ui/<identifier>/`.
+
+    Akceptujemy klucz configu (np. `llamacpp1`) lub jego prefiks bez końcowego `/`
+    (np. `llamaL`), żeby URL był przyjaźniejszy niezależnie od tego, jak myślisz o
+    backendach. Klucz configu ma pierwszeństwo.
+    """
+    backends = CFG.get("backends", {})
+    if name in backends and backends[name].get("webui"):
+        return name
+    for bname, bcfg in backends.items():
+        prefix = (bcfg.get("prefix") or "").rstrip("/")
+        if prefix and prefix == name and bcfg.get("webui"):
+            return bname
+    return None
+
+
+def _webui_backend_from_referer(referer: str) -> str | None:
+    """Backend dla żądania API frontendu llama.cpp o danym Refererze.
+
+    Frontend (SvelteKit) miesza URL-e względne (`./v1/chat/completions` — te
+    idą przez prefiks /ui/<backend>/) z bezwzględnymi (`/v1/models`, `/models/load`,
+    `/tokenize`, `/tools` — te omijają prefiks i trafiają w korzeń bramy). Te drugie
+    routujemy po Refererze strony /ui/<backend>/, żeby frontend widział docelowy serwer.
+    """
+    if not referer:
+        return None
+    path = urlparse(referer).path
+    if not path.startswith("/ui/"):
+        return None
+    return _find_webui_backend(path[len("/ui/"):].split("/", 1)[0])
+
+
+def _server_root(base_url: str) -> str:
+    """Korzeń serwera backendu (bez `/v1`).
+
+    Frontend llama.cpp odwołuje się do pełnych ścieżek względem korzenia serwera
+    (`/v1/models`, `/models/load`, `/props`, `./_app/...`), a `base_url` w configu
+    to baza OpenAI-compat (`<korzeń>/v1`). Zdejmujemy końcowe `/v1`, by dostać korzeń.
+    """
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")]
+    return root or base_url
+
+
+async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
+    """Przekazuje żądanie do backendu (ścieżka względem jego korzenia) i zwraca odpowiedź ze streamingu."""
+    bcfg = CFG["backends"][backend_name]
+    base = _server_root(bcfg["base_url"])
+    target = f"{base}/{subpath}" if subpath else base + "/"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+
+    fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in _REQ_STRIP_HEADERS}
+    body = await request.body()
+
+    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0))
+    try:
+        upstream = client.build_request(request.method, target, headers=fwd_headers, content=body if body else None)
+        resp = await client.send(upstream, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        log.warning("web UI proxy: backend '%s' niedostępny (%s)", backend_name, exc)
+        return JSONResponse(status_code=502, content={"error": {"code": 502, "message": f"backend '{backend_name}' unavailable"}})
+
+    resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _RESP_STRIP_HEADERS}
+
+    async def gen():
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(gen(), status_code=resp.status_code, headers=resp_headers)
+
 
 mcp_sessions: dict[str, ClientSession] = {}
 mcp_tool_map: dict[str, tuple[str, str]] = {}
@@ -204,19 +300,53 @@ app = FastAPI(lifespan=lifespan)
 @app.middleware("http")
 async def ip_allowlist_middleware(request: Request, call_next):
     """Odrzuca żądania z IP spoza listy `server.allowed_ips` (pusta lista = dostęp dla wszystkich)."""
-    if ALLOWED_IPS:
-        client_ip = request.client.host if request.client else ""
-        try:
-            addr = ipaddress.ip_address(client_ip)
-        except ValueError:
-            addr = None
-        if addr is None or not any(addr in net for net, _ in ALLOWED_IPS):
-            log.warning("403 — IP %s nie w allowed_ips (%s)", client_ip or "brak", request.url.path)
-            return JSONResponse(
-                status_code=403,
-                content={"error": {"code": 403, "message": f"IP {client_ip or 'unknown'} not allowed"}},
-            )
+    client_ip = request.client.host if request.client else ""
+    if not _ip_allowed(client_ip):
+        log.warning("403 — IP %s nie w allowed_ips (%s)", client_ip or "brak", request.url.path)
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"code": 403, "message": f"IP {client_ip or 'unknown'} not allowed"}},
+        )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def webui_referer_middleware(request: Request, call_next):
+    """Routuje bezwzględne URL-e API frontendu llama.cpp (`/v1/models`, `/models/load`,
+    `/tokenize`, `/tools`…) po Refererze strony `/ui/<backend>/`, żeby frontend
+    rozmawiał z konkretnym serwerem; żądania względne (`./v1/...`) idą przez prefiks."""
+    client_ip = request.client.host if request.client else ""
+    if not _ip_allowed(client_ip):
+        log.warning("403 — IP %s nie w allowed_ips (%s)", client_ip or "brak", request.url.path)
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"code": 403, "message": f"IP {client_ip or 'unknown'} not allowed"}},
+        )
+    backend = _webui_backend_from_referer(request.headers.get("referer", ""))
+    if backend and not request.url.path.startswith("/ui/"):
+        return await _proxy_to_backend(backend, request.url.path.lstrip("/"), request)
+    return await call_next(request)
+
+
+@app.api_route("/ui/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def webui_prefix(request: Request, rest: str):
+    """Prefiksowy proxy web UI backendu: /ui/<backend>/… → <base_url>/…
+
+    Wymaga `webui: true` w konfiguracji backendu. `/ui/<backend>` (bez ukośnika)
+    przekierowuje na `/ui/<backend>/`, żeby względne ścieżki assetów frontendu
+    (`./_app/…`) resolve'owały się poprawnie.
+    """
+    name, _, subpath = rest.partition("/")
+    backend_name = _find_webui_backend(name)
+    if not backend_name:
+        raise HTTPException(status_code=404, detail=f"Web UI nie jest włączone dla backendu '{name}'")
+    # Tylko dokładny /ui/<name> (bez subpath i bez ukośnika) przekierowujemy na
+    # /ui/<name>/ — dzięki temu względne ścieżki assetów frontendu (`./_app/…`)
+    # resolve'ują się od katalogu /ui/<name>/. Ścieżki z subpath idą od razu do proxy.
+    # Redirect zachowuje identifier użytkownika (prefiks lub klucz configu).
+    if not subpath and not request.url.path.endswith("/"):
+        return RedirectResponse(url=f"/ui/{name}/", status_code=307)
+    return await _proxy_to_backend(backend_name, subpath, request)
 
 
 async def run_gateway_tool(name: str, args_str: str) -> str:

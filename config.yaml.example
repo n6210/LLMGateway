@@ -18,12 +18,14 @@ backends:
     base_url: "http://ADRES_LLAMACPP:9931/v1"  # np. http://192.168.1.10:9931/v1
     prefix: "llama/"
     enabled: true              # false = wyłącz backend (modeli nie będzie w liście)
+    webui: true               # wystaw wbudowane web UI llama.cpp pod /ui/<backend>/
   ollama:
     type: "ollama"
     base_url: "http://ADRES_OLLAMY:11434/v1"   # np. http://192.168.1.10:11434/v1
     native_url: "http://ADRES_OLLAMY:11434"
     prefix: "ollama/"
     enabled: true
+    # webui: true             # (Ollama nie ma tego web UI — zostaw wyłączone)
 
 search:
   enabled: true

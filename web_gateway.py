@@ -84,6 +84,9 @@ def _validate_config() -> list[str]:
         mti = server.get("max_tool_iterations")
         if mti is not None and (isinstance(mti, bool) or not isinstance(mti, int) or mti < 1):
             problems.append("server.max_tool_iterations musi być liczbą całkowitą ≥ 1")
+        ai = server.get("allowed_ips")
+        if ai is not None and not isinstance(ai, (list, str)):
+            problems.append("server.allowed_ips musi być listą IP/CIDR")
     mcp = CFG.get("mcp_servers") or {}
     if not isinstance(mcp, dict):
         problems.append("'mcp_servers' musi być słownikiem")
@@ -116,7 +119,16 @@ def parse_allowed_ips() -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Netw
     Pusta lista (lub brak sekcji) = dostęp dla wszystkich.
     """
     out = []
-    for entry in CFG.get("server", {}).get("allowed_ips") or []:
+    entries = (CFG.get("server") or {}).get("allowed_ips")
+    if not entries:
+        return []
+    if isinstance(entries, str):
+        # Literówka `allowed_ips: "127.0.0.1"` (zamiast listy) nie może po cichu
+        # wyłączyć allowlisty: iteracja po stringu dawała same błędne CIDR-y,
+        # pusta lista = dostęp dla wszystkich. Traktujemy string jako jeden wpis.
+        log.warning("allowed_ips: oczekiwano listy — traktuję string jako pojedynczy wpis")
+        entries = [entries]
+    for entry in entries:
         ip_part, _, comment = str(entry).partition("#")
         ip_part = ip_part.strip()
         if not ip_part:

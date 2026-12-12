@@ -89,6 +89,19 @@ def test_parse_allowed_ips_cidr_and_comment(wg, monkeypatch):
     assert len(parsed) == 2
 
 
+def test_parse_allowed_ips_string_is_single_entry(wg, monkeypatch):
+    # Literówka (string zamiast listy) nie może wyłączyć allowlisty (fail-open).
+    monkeypatch.setattr(wg, "CFG", {"server": {"allowed_ips": "127.0.0.1"}})
+    parsed = wg.parse_allowed_ips()
+    assert len(parsed) == 1
+    assert str(parsed[0][0]) == "127.0.0.1/32"
+
+
+def test_parse_allowed_ips_none_server(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": None})
+    assert wg.parse_allowed_ips() == []
+
+
 def test_ip_allowed_empty_list_means_all(wg, monkeypatch):
     monkeypatch.setattr(wg, "ALLOWED_IPS", [])
     assert wg._ip_allowed("8.8.8.8") is True

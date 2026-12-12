@@ -320,3 +320,9 @@ W logach bramy wtedy widać `[step N] Executing ...`.
   nazwie `llamacpp` — zmiana nazw backendów nie łamie discovery.
 - Brama nie ma autoryzacji — bind `0.0.0.0` wystawia ją w sieci; jeśli
   to istotne, zmień `host` na `127.0.0.1` albo dodaj reverse-proxy z auth.
+- **Restart a otwarte web UI** — karta web UI llama.cpp trzyma długie SSE
+  (`/ui/<backend>/models/sse`). Przy shutdownie brama domyka aktywne strumienie
+  proxy *przed* czekaniem uvicorna (`GatewayServer.shutdown` → `_close_active_streams`),
+  więc restart jest natychmiastowy i **bez tracebacku `CancelledError`**. W logu
+  pojawi się jedynie `web UI proxy: strumień ... przerwany: ReadError` — to
+  oczekiwane. `server.graceful_shutdown` (domyślnie 10 s) to limit awaryjny.

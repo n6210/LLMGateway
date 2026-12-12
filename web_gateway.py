@@ -136,6 +136,26 @@ ALLOWED_IPS = parse_allowed_ips()
 _REQ_STRIP_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding", "content-length", "accept-encoding"}
 _RESP_STRIP_HEADERS = {"transfer-encoding", "content-encoding", "content-length", "connection"}
 
+# Aktywne strumienie proxy (SSE web UI, streamowane odpowiedzi) — zamykane przy
+# shutdownie, żeby uvicorn nie musiał anulować ich po timeoucie (→ traceback).
+_active_streams: set[tuple[httpx.AsyncClient, httpx.Response]] = set()
+
+
+async def _close_active_streams() -> None:
+    """Zamyka wszystkie otwarte strumienie proxy. Wywoływane przy shutdownie
+    serwera ZANIM uvicorn czeka na zamknięcie połączeń — dzięki temu generator
+    kończy się sam i połączenie znika bez anulowania tasku (brak tracebacku)."""
+    for client, resp in list(_active_streams):
+        try:
+            await resp.aclose()
+        except Exception:
+            pass
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+    _active_streams.clear()
+
 
 def _ip_allowed(client_ip: str) -> bool:
     """Czy IP przechodzi allowlistę (pusta lista = dostęp dla wszystkich)."""
@@ -251,6 +271,7 @@ async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
     resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _RESP_STRIP_HEADERS}
 
     async def gen():
+        _active_streams.add((client, resp))
         try:
             async for chunk in resp.aiter_bytes():
                 yield chunk
@@ -260,6 +281,7 @@ async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
             log.warning("web UI proxy: strumień z '%s' przerwany: %s: %s",
                         backend_name, type(exc).__name__, exc)
         finally:
+            _active_streams.discard((client, resp))
             await resp.aclose()
             await client.aclose()
 
@@ -712,6 +734,7 @@ async def open_stream_response(url: str, payload: dict):
         return JSONResponse(content=content, status_code=resp.status_code)
 
     async def gen():
+        _active_streams.add((client, resp))
         try:
             async for chunk in resp.aiter_bytes():
                 yield chunk
@@ -720,6 +743,7 @@ async def open_stream_response(url: str, payload: dict):
             # strumień z czytelnym logiem zamiast nieobsłużonego tracebacku ASGI.
             log.warning("stream do backendu przerwany: %s: %s", type(exc).__name__, exc)
         finally:
+            _active_streams.discard((client, resp))
             await resp.aclose()
             await client.aclose()
 
@@ -946,8 +970,20 @@ async def chat_completions(request: Request):
 if __name__ == "__main__":
     import uvicorn
     srv = CFG["server"]
+
+    class GatewayServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            # Najpierw domykamy aktywne strumienie proxy (SSE web UI itp.), żeby
+            # ich taski zakończyły się same PRZED czekaniem uvicorna. Bez tego
+            # uvicorn po timeoucie anuluje task i loguje traceback CancelledError.
+            await _close_active_streams()
+            await super().shutdown(sockets=sockets)
+
     # timeout_graceful_shutdown: bez tego uvicorn czeka w nieskończoność na otwarte
     # połączenia (web UI llama.cpp trzyma SSE /models/sse) → restart "wisi".
-    uvicorn.run(app, host=srv.get("host", "0.0.0.0"), port=srv.get("port", 4000),
-                timeout_graceful_shutdown=srv.get("graceful_shutdown", 10))
+    config = uvicorn.Config(
+        app, host=srv.get("host", "0.0.0.0"), port=srv.get("port", 4000),
+        timeout_graceful_shutdown=srv.get("graceful_shutdown", 10),
+    )
+    GatewayServer(config).run()
     

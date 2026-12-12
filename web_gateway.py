@@ -967,18 +967,22 @@ async def chat_completions(request: Request):
         return JSONResponse(content=data)
 
 
-if __name__ == "__main__":
-    import uvicorn
+import uvicorn
+
+
+class GatewayServer(uvicorn.Server):
+    async def shutdown(self, sockets=None):
+        # Najpierw domykamy aktywne strumienie proxy (SSE web UI itp.), żeby
+        # ich taski zakończyły się same PRZED czekaniem uvicorna. Bez tego
+        # uvicorn po timeoucie anuluje task i loguje traceback CancelledError.
+        await _close_active_streams()
+        await super().shutdown(sockets=sockets)
+
+
+def run_server() -> None:
+    """Uruchamia serwer uvicorn. Wydzielone, by dało się uruchomić także z
+    `web_gateway.pyz` (zipapp woła `web_gateway:run_server`)."""
     srv = CFG["server"]
-
-    class GatewayServer(uvicorn.Server):
-        async def shutdown(self, sockets=None):
-            # Najpierw domykamy aktywne strumienie proxy (SSE web UI itp.), żeby
-            # ich taski zakończyły się same PRZED czekaniem uvicorna. Bez tego
-            # uvicorn po timeoucie anuluje task i loguje traceback CancelledError.
-            await _close_active_streams()
-            await super().shutdown(sockets=sockets)
-
     # timeout_graceful_shutdown: bez tego uvicorn czeka w nieskończoność na otwarte
     # połączenia (web UI llama.cpp trzyma SSE /models/sse) → restart "wisi".
     config = uvicorn.Config(
@@ -986,4 +990,8 @@ if __name__ == "__main__":
         timeout_graceful_shutdown=srv.get("graceful_shutdown", 10),
     )
     GatewayServer(config).run()
+
+
+if __name__ == "__main__":
+    run_server()
     

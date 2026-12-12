@@ -4,3 +4,5 @@ __pycache__/
 config.yaml
 .#*
 .pytest_cache/
+
+web_gateway.pyz

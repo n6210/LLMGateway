@@ -192,6 +192,20 @@ Testy wczytują własny minimalny config `tests/config.test.yaml` (przez
 `GATEWAY_CONFIG` w `tests/conftest.py`), więc nie wymagają produkcyjnego
 `config.yaml`.
 
+### Pakowanie do `web_gateway.pyz`
+
+```bash
+./build_pyz.sh            # tworzy web_gateway.pyz (Python zipapp)
+./web_gateway.pyz         # uruchomienie (shebang wskazuje .venv/bin/python)
+```
+
+`web_gateway.pyz` to pojedynczy plik zipapp, ale **nie zawiera zależności**
+(zipimport nie obsługuje rozszerzeń natywnych `.so`), więc uruchamiaj go
+interpreterem, który je ma — domyślnie `.venv/bin/python`. Inny interpreter:
+`PYTHON=/usr/bin/python3 ./build_pyz.sh`. Config podaj przez
+`GATEWAY_CONFIG=/ścieżka/config.yaml ./web_gateway.pyz`.
+
+
 ## Integracja z opencode
 
 W `~/.config/opencode/opencode.json` wystarczy skierować provider `ollama`

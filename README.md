@@ -78,6 +78,12 @@ respektują flagi `search.enabled` / `fetch.enabled` z configu.
 Zwracane `content` dla search to snippet DDG, dla fetch — wyeksstraktowany
 markdown (trafilatura) przycięty do `fetch.max_chars`.
 
+`/api/web_fetch` (i narzędzie `srv_web_fetch`) ma **ochronę przed SSRF**:
+dozwolone są tylko `http`/`https`, a każde przekierowanie jest walidowane —
+adresy prywatne/lokalne (`127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`,
+`169.254/16`, `::1`, IPv4-mapped IPv6 itd.) oraz `file://` są odrzucane
+(HTTP 400 / `Fetch error`).
+
 ## Konfiguracja (`config.yaml`)
 
 ```yaml

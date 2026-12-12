@@ -172,6 +172,20 @@ Trwały zapis do pliku:
 ./.venv/bin/python ./web_gateway.py >> gateway.log 2>&1
 ```
 
+### Testy
+
+Testy jednostkowe czystych funkcji (bez sieci i bez uruchamiania bramki) są w
+katalogu `tests/`:
+
+```bash
+./.venv/bin/pip install -r requirements-dev.txt   # doinstalowuje pytest
+./.venv/bin/python -m pytest tests/ -v
+```
+
+Testy wczytują własny minimalny config `tests/config.test.yaml` (przez
+`GATEWAY_CONFIG` w `tests/conftest.py`), więc nie wymagają produkcyjnego
+`config.yaml`.
+
 ## Integracja z opencode
 
 W `~/.config/opencode/opencode.json` wystarczy skierować provider `ollama`

@@ -1,0 +1,176 @@
+"""Testy czystych funkcji pomocniczych — bez sieci i bez live serwisu."""
+
+import ipaddress
+
+import pytest
+
+
+# --- _backend_prefix --------------------------------------------------------
+
+def test_backend_prefix_default_uses_key(wg):
+    assert wg._backend_prefix("llamaL", {}) == "llamaL/"
+
+
+def test_backend_prefix_custom(wg):
+    assert wg._backend_prefix("llamaL", {"prefix": "L"}) == "L/"
+
+
+def test_backend_prefix_custom_with_trailing_slash(wg):
+    assert wg._backend_prefix("llamaL", {"prefix": "L/"}) == "L/"
+
+
+def test_backend_prefix_empty_string_is_no_prefix(wg):
+    # Pusty prefix nie może zamienić się w "/" łapiący wszystko.
+    assert wg._backend_prefix("llamaL", {"prefix": ""}) == ""
+
+
+# --- _backend_native --------------------------------------------------------
+
+def test_backend_native_derives_from_base_url(wg):
+    assert wg._backend_native({"base_url": "http://host:11434/v1"}) == "http://host:11434"
+
+
+def test_backend_native_base_url_without_v1(wg):
+    assert wg._backend_native({"base_url": "http://host:11434"}) == "http://host:11434"
+
+
+def test_backend_native_explicit_url_wins(wg):
+    assert wg._backend_native(
+        {"base_url": "http://host:11434/v1", "native_url": "http://other:11434/"}
+    ) == "http://other:11434"
+
+
+# --- _safe_int --------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("abc", 5),
+        (None, 5),
+        (3.7, 3),
+        (-5, 1),
+        (999, 10),
+        ("7", 7),
+        (True, 1),
+    ],
+)
+def test_safe_int(wg, value, expected):
+    assert wg._safe_int(value, default=5, lo=1, hi=10) == expected
+
+
+# --- _as_list_of_dicts ------------------------------------------------------
+
+def test_as_list_of_dicts_string_is_empty(wg):
+    assert wg._as_list_of_dicts("abc") == []
+
+
+def test_as_list_of_dicts_none_is_empty(wg):
+    assert wg._as_list_of_dicts(None) == []
+
+
+def test_as_list_of_dicts_filters_non_dicts(wg):
+    assert wg._as_list_of_dicts([1, {"a": 2}, "x"]) == [{"a": 2}]
+
+
+def test_as_list_of_dicts_passthrough(wg):
+    items = [{"role": "user", "content": "hi"}]
+    assert wg._as_list_of_dicts(items) == items
+
+
+# --- parse_allowed_ips / _ip_allowed ---------------------------------------
+
+def test_parse_allowed_ips_cidr_and_comment(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {"allowed_ips": [
+        "127.0.0.1",
+        "10.0.0.0/8 # lokalna siec",
+    ]}})
+    parsed = wg.parse_allowed_ips()
+    assert len(parsed) == 2
+
+
+def test_ip_allowed_empty_list_means_all(wg, monkeypatch):
+    monkeypatch.setattr(wg, "ALLOWED_IPS", [])
+    assert wg._ip_allowed("8.8.8.8") is True
+
+
+def test_ip_allowed_member_and_outsider(wg, monkeypatch):
+    monkeypatch.setattr(wg, "ALLOWED_IPS", [
+        (ipaddress.ip_network("192.168.10.0/24"), ""),
+    ])
+    assert wg._ip_allowed("192.168.10.5") is True
+    assert wg._ip_allowed("8.8.8.8") is False
+
+
+def test_ip_allowed_invalid_ip(wg, monkeypatch):
+    monkeypatch.setattr(wg, "ALLOWED_IPS", [
+        (ipaddress.ip_network("192.168.10.0/24"), ""),
+    ])
+    assert wg._ip_allowed("nie-ip") is False
+
+
+# --- resolve_backend --------------------------------------------------------
+
+def _cfg_two_backends():
+    return {
+        "server": {},
+        "backends": {
+            "a": {"base_url": "http://a/v1", "prefix": "A"},
+            "b": {"base_url": "http://b/v1", "prefix": "B"},
+        },
+    }
+
+
+def test_resolve_backend_by_prefix(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", _cfg_two_backends())
+    name, base, model = wg.resolve_backend("B/model-x")
+    assert (name, base, model) == ("b", "http://b/v1", "model-x")
+
+
+def test_resolve_backend_no_prefix_falls_to_first(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", _cfg_two_backends())
+    name, base, model = wg.resolve_backend("model-x")
+    assert name == "a" and model == "model-x"
+
+
+def test_resolve_backend_skips_disabled(wg, monkeypatch):
+    cfg = _cfg_two_backends()
+    cfg["backends"]["a"]["enabled"] = False
+    monkeypatch.setattr(wg, "CFG", cfg)
+    name, _, model = wg.resolve_backend("model-x")
+    assert name == "b"
+
+
+# --- _validate_config -------------------------------------------------------
+
+def test_validate_config_ok(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", _cfg_two_backends())
+    assert wg._validate_config() == []
+
+
+def test_validate_config_missing_server(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"backends": {"a": {"base_url": "http://a/v1"}}})
+    problems = wg._validate_config()
+    assert any("server" in p for p in problems)
+
+
+def test_validate_config_bad_backend(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {
+        "zly": {"base_url": "ftp://nope", "type": "cos", "enabled": "tak"},
+        "pusty": {},
+    }})
+    problems = wg._validate_config()
+    joined = "\n".join(problems)
+    assert "http://" in joined
+    assert "type" in joined
+    assert "enabled" in joined
+    assert "base_url" in joined
+
+
+def test_validate_config_non_dict_mcp_entry(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {},
+        "backends": {"a": {"base_url": "http://a/v1"}},
+        "mcp_servers": {"zly": "to-jest-string"},
+    })
+    problems = wg._validate_config()
+    assert any("mcp 'zly'" in p for p in problems)

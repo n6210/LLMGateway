@@ -1,0 +1,15 @@
+# Minimalny config używany wyłącznie przez testy (GATEWAY_CONFIG w conftest.py).
+server:
+  host: "127.0.0.1"
+  port: 4999
+  allowed_ips: []
+backends:
+  mock:
+    type: "openai"
+    base_url: "http://127.0.0.1:9999/v1"
+    enabled: true
+search:
+  enabled: false
+fetch:
+  enabled: false
+mcp_servers: {}

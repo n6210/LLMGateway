@@ -1,0 +1,3 @@
+-r requirements.txt
+# Zależności deweloperskie (testy) — nie są potrzebne do uruchomienia bramki.
+pytest==8.*

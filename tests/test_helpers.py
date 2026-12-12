@@ -202,6 +202,17 @@ def test_validate_config_server_values_ok(wg, monkeypatch):
     assert wg._validate_config() == []
 
 
+def test_validate_config_webui_on_ollama_is_warning_not_error(wg, monkeypatch, caplog):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {},
+        "backends": {"o": {"base_url": "http://o/v1", "type": "ollama", "webui": True}},
+    })
+    with caplog.at_level("WARNING", logger="web_gateway"):
+        problems = wg._validate_config()
+    assert not any("webui" in p for p in problems)
+    assert any("webui" in r.message for r in caplog.records)
+
+
 # --- throttle warningu "model bez prefiksu" --------------------------------
 
 def test_no_prefix_warning_is_throttled_per_model(wg, monkeypatch, caplog):

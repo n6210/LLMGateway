@@ -65,7 +65,7 @@ def _validate_config() -> list[str]:
             if "enabled" in bcfg and not isinstance(bcfg["enabled"], bool):
                 problems.append(f"backend '{bname}': 'enabled' musi być true/false")
             if bcfg.get("webui") and btype == "ollama":
-                problems.append(f"backend '{bname}': 'webui: true' nie ma sensu dla type=ollama (Ollama nie ma web UI)")
+                log.warning("backend '%s': 'webui: true' jest ignorowane dla type=ollama (Ollama nie ma web UI)", bname)
     if "server" not in CFG:
         problems.append("sekcja 'server' jest wymagana (host/port)")
     server = CFG.get("server")

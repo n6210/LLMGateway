@@ -109,6 +109,14 @@ def test_ip_allowed_invalid_ip(wg, monkeypatch):
     assert wg._ip_allowed("nie-ip") is False
 
 
+def test_ip_allowed_ipv4_mapped_ipv6(wg, monkeypatch):
+    monkeypatch.setattr(wg, "ALLOWED_IPS", [
+        (ipaddress.ip_network("192.168.10.0/24"), ""),
+    ])
+    assert wg._ip_allowed("::ffff:192.168.10.5") is True
+    assert wg._ip_allowed("::ffff:8.8.8.8") is False
+
+
 # --- resolve_backend --------------------------------------------------------
 
 def _cfg_two_backends():

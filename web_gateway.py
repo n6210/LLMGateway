@@ -144,7 +144,12 @@ def _ip_allowed(client_ip: str) -> bool:
         addr = ipaddress.ip_address(client_ip)
     except ValueError:
         return False
-    return any(addr in net for net, _ in ALLOWED_IPS)
+    # IPv4-mapped IPv6 (::ffff:192.168.10.5) — sprawdzaj też zmapowany IPv4,
+    # inaczej dual-stack klient fałszywie dostaje 403 mimo dozwolonego adresu.
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        candidates.append(addr.ipv4_mapped)
+    return any(c in net for c in candidates for net, _ in ALLOWED_IPS)
 
 
 def _backend_prefix(bname: str, bcfg: dict) -> str:

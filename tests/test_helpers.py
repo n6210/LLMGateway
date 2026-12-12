@@ -672,3 +672,80 @@ def test_tool_loop_tail_is_502(wg, monkeypatch):
     assert r.status_code == 502
     assert r.json()["error"]["type"] == "tool_loop_exceeded"
     assert calls["n"] == 2
+
+
+# --- Paczka D: proxy headers, nazwy narzędzi, logi, trailing slash ----------
+
+def test_uvicorn_kwargs_defaults_and_custom(wg):
+    kw = wg._uvicorn_kwargs({})
+    assert kw["proxy_headers"] is True
+    assert kw["forwarded_allow_ips"] == "127.0.0.1,::1"
+    kw2 = wg._uvicorn_kwargs({"forwarded_allow_ips": "10.0.0.1", "port": 5000})
+    assert kw2["forwarded_allow_ips"] == "10.0.0.1" and kw2["port"] == 5000
+
+
+@pytest.mark.parametrize("val", ["", 123, [], ["ok", 5]])
+def test_validate_forwarded_allow_ips_bad(wg, monkeypatch, val):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {"forwarded_allow_ips": val},
+        "backends": {"a": {"base_url": "http://a/v1"}},
+    })
+    assert any("forwarded_allow_ips" in p for p in wg._validate_config())
+
+
+def test_sanitize_tool_name(wg):
+    used: set[str] = set()
+    assert wg._sanitize_tool_name("srv_mój serwer.narzędzie!", used) == "srv_m_j_serwer_narz_dzie_"
+    a = wg._sanitize_tool_name("a b", used)
+    b = wg._sanitize_tool_name("a/b", used)
+    assert a == "a_b" and b == "a_b-2"
+    long = wg._sanitize_tool_name("x" * 100, used)
+    assert len(long) == 64
+
+
+def test_args_preview_truncates(wg):
+    out = wg._args_preview('{"k": "' + "x" * 500 + '"}')
+    assert len(out) <= 201
+
+
+def test_own_path_trailing_slash_not_proxied(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {},
+        "backends": {"mock": {"base_url": "http://127.0.0.1:9999/v1", "webui": True}},
+    })
+    with _client() as client:
+        r = client.get("/api/tags/", headers={"referer": "http://testserver/ui/mock/"},
+                       follow_redirects=False)
+    assert r.status_code == 307  # redirect gatewaya, nie 502 z proxy
+
+
+def test_stream_string_false_is_not_stream(wg, monkeypatch):
+    import httpx as _httpx
+
+    _with_mock_httpx(wg, monkeypatch, lambda req: _httpx.Response(200, json={
+        "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+    }))
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {"mock": {"base_url": "http://mock/v1"}},
+    })
+    with _client() as client:
+        monkeypatch.setattr(wg, "gateway_tools", [])
+        r = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": "false",
+        })
+    assert r.status_code == 200
+    assert "application/json" in (r.headers.get("content-type") or "")
+
+
+def test_fetch_redirect_without_location_returns_body(wg, monkeypatch):
+    import httpx as _httpx
+
+    real_client = wg.httpx.Client
+    monkeypatch.setattr(wg, "_validate_public_url", lambda url: None)
+    monkeypatch.setattr(
+        wg.httpx, "Client",
+        lambda *a, **k: real_client(transport=_httpx.MockTransport(
+            lambda req: _httpx.Response(302, text="tu ciało")),
+            headers=k.get("headers"), timeout=k.get("timeout")),
+    )
+    assert wg._fetch_public("https://example.com/x") == "tu ciało"

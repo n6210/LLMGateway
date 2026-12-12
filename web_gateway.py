@@ -142,6 +142,12 @@ def _validate_config() -> list[str]:
     gs = server.get("graceful_shutdown")
     if gs is not None and (isinstance(gs, bool) or not isinstance(gs, (int, float)) or gs < 0):
         problems.append("server.graceful_shutdown musi być liczbą ≥ 0")
+    fai = server.get("forwarded_allow_ips")
+    if fai is not None and not (
+        (isinstance(fai, str) and fai.strip())
+        or (isinstance(fai, list) and fai and all(isinstance(x, str) and x.strip() for x in fai))
+    ):
+        problems.append("server.forwarded_allow_ips musi być stringiem lub listą stringów (IP proxy)")
     tt = server.get("tool_timeout")
     if tt is not None and (isinstance(tt, bool) or not isinstance(tt, (int, float)) or tt <= 0):
         problems.append("server.tool_timeout musi być liczbą > 0 (sekundy)")
@@ -490,11 +496,34 @@ def build_builtin_tools() -> list[dict]:
     return tools
 
 
+def _sanitize_tool_name(raw: str, used: set[str]) -> str:
+    """Nazwa narzędzia zgodna z `^[A-Za-z0-9_-]{1,64}$` (wymóg OpenAI);
+    kolizje po sanityzacji rozstrzygamy sufiksem `-2`, `-3`…"""
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", raw) or "tool"
+    if len(name) > 64:
+        digest = hashlib.sha256(raw.encode()).hexdigest()[:8]
+        name = f"{name[:55]}_{digest}"
+    candidate, n = name, 2
+    while candidate in used:
+        suffix = f"-{n}"
+        candidate = name[: 64 - len(suffix)] + suffix
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+def _args_preview(arguments) -> str:
+    """Krótki podgląd argumentów do loga — bez wylewania potencjalnych sekretów w całości."""
+    text = arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False, default=str)
+    return text[:200] + ("…" if len(text) > 200 else "")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global gateway_tools
     stack = AsyncExitStack()
     tools = build_builtin_tools()
+    used_tool_names = {t["function"]["name"] for t in tools}
 
     for srv_name, srv_cfg in (CFG.get("mcp_servers") or {}).items():
         try:
@@ -532,7 +561,7 @@ async def lifespan(app: FastAPI):
                 mcp_sessions[srv_name] = session
 
                 for t in listed.tools:
-                    api_name = f"srv_{srv_name}_{t.name}"
+                    api_name = _sanitize_tool_name(f"srv_{srv_name}_{t.name}", used_tool_names)
                     mcp_tool_map[api_name] = (srv_name, t.name)
                     tools.append({
                         "type": "function",
@@ -605,7 +634,7 @@ async def webui_referer_middleware(request: Request, call_next):
         path = request.url.path
         # Ścieżki własne bramki zawsze obsługuje bramka — bez tego otwarty web UI
         # (Referer: /ui/<backend>/) przechwytywałby np. /api/tags i /version.
-        if path not in _GATEWAY_OWN_PATHS:
+        if (path.rstrip("/") or "/") not in _GATEWAY_OWN_PATHS:
             return await _proxy_to_backend(backend, path.lstrip("/"), request)
     return await call_next(request)
 
@@ -805,13 +834,11 @@ def _fetch_public(url: str) -> str | None:
         for _ in range(6):
             _validate_public_url(current)
             with client.stream("GET", current) as resp:
-                if resp.is_redirect:
-                    location = resp.headers.get("location")
-                    if not location:
-                        break
-                    current = str(resp.url.join(location))
+                if resp.is_redirect and resp.headers.get("location"):
+                    current = str(resp.url.join(resp.headers["location"]))
                     continue
-                resp.raise_for_status()
+                if not resp.is_redirect:
+                    resp.raise_for_status()
                 if int(resp.headers.get("content-length") or 0) > _FETCH_MAX_BYTES:
                     raise BlockedURLError("strona przekracza limit rozmiaru (5 MB)")
                 buf = bytearray()
@@ -1074,7 +1101,7 @@ async def ollama_web_fetch(request: Request):
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await _json_body(request)
-    want_stream = bool(body.get("stream", False))
+    want_stream = body.get("stream") is True
     raw_model = body.get("model")
     if not isinstance(raw_model, str) or not raw_model:
         raise HTTPException(status_code=400, detail="Pole 'model' musi być niepustym stringiem")
@@ -1143,7 +1170,7 @@ async def chat_completions(request: Request):
             messages.append(msg)
             for tc in srv_calls:
                 fn = tc["function"]
-                log.info("[step %d] Executing %s(%s)", step + 1, fn["name"], fn.get("arguments", "{}"))
+                log.info("[step %d] Executing %s(%s)", step + 1, fn["name"], _args_preview(fn.get("arguments", "{}")))
                 result = await run_gateway_tool(fn["name"], fn.get("arguments", "{}"))
                 messages.append({
                     "role": "tool",
@@ -1170,16 +1197,26 @@ class GatewayServer(uvicorn.Server):
         await super().shutdown(sockets=sockets)
 
 
+def _uvicorn_kwargs(srv: dict) -> dict:
+    """Parametry uvicorna. `proxy_headers`/`forwarded_allow_ips` ustawiamy JAWNIE:
+    domyślnie uvicorn ufa nagłówkom X-Forwarded-* tylko od 127.0.0.1/::1 (i czyta
+    env FORWARDED_ALLOW_IPS) — semantyka allowlisty IP nie może zależeć od ukrytych
+    domyślnych. Za lokalnym reverse-proxy ustaw forwarded_allow_ips na jego IP."""
+    return {
+        "host": srv.get("host", "0.0.0.0"),
+        "port": srv.get("port", 4000),
+        "timeout_graceful_shutdown": srv.get("graceful_shutdown", 10),
+        "proxy_headers": True,
+        "forwarded_allow_ips": srv.get("forwarded_allow_ips", "127.0.0.1,::1"),
+    }
+
+
 def run_server() -> None:
     """Uruchamia serwer uvicorn. Wydzielone, by dało się uruchomić także z
     `web_gateway.pyz` (zipapp woła `web_gateway:run_server`)."""
-    srv = CFG["server"]
     # timeout_graceful_shutdown: bez tego uvicorn czeka w nieskończoność na otwarte
     # połączenia (web UI llama.cpp trzyma SSE /models/sse) → restart "wisi".
-    config = uvicorn.Config(
-        app, host=srv.get("host", "0.0.0.0"), port=srv.get("port", 4000),
-        timeout_graceful_shutdown=srv.get("graceful_shutdown", 10),
-    )
+    config = uvicorn.Config(app, **_uvicorn_kwargs(CFG["server"]))
     GatewayServer(config).run()
 
 

@@ -98,6 +98,7 @@ server:
     - "127.0.0.1 # lokalny opencode"
     # - "192.168.1.15 # laptop"
     # - "192.168.1.0/24 # sieć LAN"
+  # forwarded_allow_ips: "127.0.0.1,::1"  # tylko za lokalnym reverse-proxy (jego IP)
 
 backends:
   llamacpp1:

@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import httpx2
@@ -86,6 +87,23 @@ def _backend_prefix(bname: str, bcfg: dict) -> str:
         prefix = bname
     prefix = str(prefix).strip().rstrip("/")
     return prefix + "/" if prefix else ""
+
+
+def _backend_native(bcfg: dict) -> str:
+    """Natywny (nie-OpenAI) adres backendu Ollama, czyli `base_url` bez `/v1`.
+
+    `native_url` jest OPCJONALNY: domyślnie wyprowadzamy go z `base_url`,
+    odcinając końcowy segment ścieżki `v1` (konwencjonalny element dla
+    OpenAI-kompatybilnego endpointu). Jeśli `base_url` nie kończy się na
+    `v1`, używany jest jako jest.
+    """
+    if bcfg.get("native_url"):
+        return str(bcfg["native_url"]).rstrip("/")
+    scheme, netloc, path = urlsplit(str(bcfg["base_url"]).rstrip("/"))[:3]
+    segs = [s for s in path.split("/") if s]
+    if segs and segs[-1].lower() == "v1":
+        segs.pop()
+    return urlunsplit((scheme, netloc, "/" + "/".join(segs) if segs else "", "", ""))
 
 
 def _find_webui_backend(name: str) -> str | None:
@@ -468,8 +486,7 @@ async def ollama_tags():
             prefix = _backend_prefix(bname, bcfg)
             try:
                 if bcfg.get("type") == "ollama":
-                    native = bcfg.get("native_url", "http://127.0.0.1:11434").rstrip("/")
-                    r = await client.get(f"{native}/api/tags")
+                    r = await client.get(f"{_backend_native(bcfg)}/api/tags")
                     for m in r.json().get("models", []):
                         prefixed = f"{prefix}{m['name']}"
                         models_out.append({**m, "name": prefixed, "model": prefixed})
@@ -498,10 +515,10 @@ async def ollama_show(request: Request):
     body = await request.json()
     raw_model = body.get("name") or body.get("model") or ""
     bname, _, target_model = resolve_backend(raw_model)
+    bcfg = CFG["backends"].get(bname, {})
 
-    if bname == "ollama":
-        ocfg = CFG["backends"]["ollama"]
-        native = ocfg.get("native_url", "http://192.168.10.2:11434").rstrip("/")
+    if bcfg.get("type") == "ollama":
+        native = _backend_native(bcfg)
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(f"{native}/api/show", json={**body, "name": target_model, "model": target_model})
             return JSONResponse(content=r.json(), status_code=r.status_code)

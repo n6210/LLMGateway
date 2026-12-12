@@ -28,7 +28,9 @@ backends:
   ollama:
     type: "ollama"
     base_url: "http://ADRES_OLLAMY:11434/v1"   # np. http://192.168.1.10:11434/v1
-    native_url: "http://ADRES_OLLAMY:11434"
+    # native_url: "http://ADRES_OLLAMY:11434"  # OPCJONALNY: domyślnie base_url bez "/v1"
+                                              # podaj tylko, gdy natywny Ollama jest pod
+                                              # innym adresem niż OpenAI-kompatybilny endpoint
     prefix: "ollama/"        # OPCJONALNY (jak wyżej); podaj tylko, gdy chcesz inny niż klucz
     enabled: true
     # webui: true             # (Ollama nie ma tego web UI — zostaw wyłączone)

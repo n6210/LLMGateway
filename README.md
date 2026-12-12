@@ -105,7 +105,7 @@ backends:
   ollama:
     type: "ollama"
     base_url: "http://127.0.0.1:11434/v1"
-    native_url: "http://127.0.0.1:11434"   # dla /api/tags i /api/show
+    # native_url: "http://127.0.0.1:11434"  # OPCJONALNY: domyślnie base_url bez "/v1"
     prefix: "ollamaR/"
 
 search:

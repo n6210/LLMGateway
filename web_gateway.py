@@ -113,7 +113,9 @@ def _validate_config() -> list[str]:
                 log.warning("backend '%s': 'webui: true' jest ignorowane dla type=ollama (Ollama nie ma web UI)", bname)
         seen_prefix: dict[str, str] = {}
         for bname, bcfg in CFG["backends"].items():
-            if not isinstance(bcfg, dict):
+            if not isinstance(bcfg, dict) or bcfg.get("enabled") is False:
+                # Wyłączony backend nie bierze udziału w routingu — jego prefiks
+                # nie może blokować startu jako „duplikat”.
                 continue
             prefix = _backend_prefix(bname, bcfg)
             if prefix in seen_prefix:
@@ -125,6 +127,9 @@ def _validate_config() -> list[str]:
         # `server:` (null) dawał crash w parse_allowed_ips zamiast czytelnego błędu.
         problems.append("sekcja 'server' jest wymagana i musi być słownikiem")
         server = {}
+    host = server.get("host")
+    if host is not None and (not isinstance(host, str) or not host.strip()):
+        problems.append("server.host musi być niepustym stringiem")
     port = server.get("port")
     if port is not None:
         if isinstance(port, bool) or not isinstance(port, int):
@@ -143,10 +148,26 @@ def _validate_config() -> list[str]:
     ai = server.get("allowed_ips")
     if ai is not None and not isinstance(ai, (list, str)):
         problems.append("server.allowed_ips musi być listą IP/CIDR")
-    for key in ("search", "fetch"):
+    elif ai:
+        # Nieprawidłowy wpis był po cichu pomijany; gdy wszystkie były złe,
+        # lista kończyła pusta = dostęp dla wszystkich (fail-open). Od teraz
+        # każdy zły wpis to błąd startowy z nazwą wpisu.
+        for entry in ([ai] if isinstance(ai, str) else ai):
+            ip_part = str(entry).partition("#")[0].strip()
+            if not ip_part:
+                continue
+            try:
+                ipaddress.ip_network(ip_part, strict=False)
+            except ValueError:
+                problems.append(f"server.allowed_ips: nieprawidłowy IP/CIDR {entry!r}")
+    for key, field in (("search", "max_results"), ("fetch", "max_chars")):
         sec = CFG.get(key)
         if sec is not None and not isinstance(sec, dict):
             problems.append(f"sekcja '{key}' musi być słownikiem")
+        elif isinstance(sec, dict) and sec.get(field) is not None:
+            val = sec[field]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                problems.append(f"{key}.{field} musi być liczbą całkowitą ≥ 1")
     mcp = CFG.get("mcp_servers") or {}
     if not isinstance(mcp, dict):
         problems.append("'mcp_servers' musi być słownikiem")
@@ -190,17 +211,22 @@ def parse_allowed_ips() -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Netw
         # pusta lista = dostęp dla wszystkich. Traktujemy string jako jeden wpis.
         log.warning("allowed_ips: oczekiwano listy — traktuję string jako pojedynczy wpis")
         entries = [entries]
+    attempted = 0
     for entry in entries:
         ip_part, _, comment = str(entry).partition("#")
         ip_part = ip_part.strip()
         if not ip_part:
             continue
+        attempted += 1
         try:
             net = ipaddress.ip_network(ip_part, strict=False)
         except ValueError:
             log.warning("allowed_ips: nieprawidłowy IP/CIDR — %r (pominięto)", entry)
             continue
         out.append((net, comment.strip()))
+    if attempted and not out:
+        # Sama lista błędnych wpisów nie może zamienić się w „allow all”.
+        raise ValueError("allowed_ips: żaden wpis nie jest poprawnym IP/CIDR — odmawiam startu (fail-closed)")
     return out
 
 
@@ -404,10 +430,16 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
     if not isinstance(model_name, str) or not model_name:
         raise HTTPException(status_code=400, detail="Brak lub nieprawidłowa nazwa modelu")
     backends = active_backends()
+    # Najdłuższy dopasowany prefiks wygrywa (a/ vs a/b/ → model a/b/x idzie do b);
+    # przy remisie (duplikat) pierwszy z configu, jak dotychczas.
+    best: tuple[str, str, str] | None = None
     for bname, bcfg in backends.items():
         prefix = _backend_prefix(bname, bcfg)
         if prefix and model_name.startswith(prefix):
-            return bname, bcfg["base_url"].rstrip("/"), model_name[len(prefix):]
+            if best is None or len(prefix) > len(_backend_prefix(best[0], backends[best[0]])):
+                best = (bname, bcfg["base_url"].rstrip("/"), model_name[len(prefix):])
+    if best is not None:
+        return best
     if not backends:
         raise HTTPException(status_code=503, detail="Brak aktywnych backendów (wszystkie enabled: false)")
     first_name, first_cfg = next(iter(backends.items()))
@@ -596,17 +628,22 @@ async def webui_prefix(request: Request, rest: str):
     return await _proxy_to_backend(backend_name, subpath, request)
 
 
-async def run_gateway_tool(name: str, args_str: str) -> str:
-    try:
-        args = json.loads(args_str or "{}")
-    except json.JSONDecodeError:
-        return "Error: invalid JSON arguments"
+async def run_gateway_tool(name: str, args_str) -> str:
+    # Część backendów zwraca `arguments` jako gotowy obiekt, nie string JSON —
+    # `json.loads(dict)` rzucał TypeError (nieobsłużony → HTTP 500).
+    if isinstance(args_str, dict):
+        args = args_str
+    else:
+        try:
+            args = json.loads(args_str or "{}")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return "Error: invalid JSON arguments"
     if not isinstance(args, dict):
         return "Error: tool arguments must be a JSON object"
 
     if name == "srv_ddg_search":
         query = args.get("query", "")
-        limit = (CFG.get("search") or {}).get("max_results", 5)
+        limit = _safe_int((CFG.get("search") or {}).get("max_results", 5), default=5, lo=1, hi=100)
 
         def _ddg():
             with DDGS() as ddgs:
@@ -620,7 +657,7 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
 
     if name == "srv_web_fetch":
         url = args.get("url", "")
-        max_chars = (CFG.get("fetch") or {}).get("max_chars", 12000)
+        max_chars = _safe_int((CFG.get("fetch") or {}).get("max_chars", 12000), default=12000, lo=1, hi=10_000_000)
 
         def _fetch():
             downloaded = _fetch_public(url)
@@ -660,10 +697,14 @@ def _safe_json(resp: httpx.Response) -> dict:
     """Treść odpowiedzi backendu jako dict; jeśli backend nie zwrócił JSON,
     pakujemy w czytelny błąd zamiast nieobsłużonego tracebacku."""
     try:
-        return resp.json()
+        data = resp.json()
     except Exception:
         return {"error": {"code": resp.status_code, "type": "backend_error",
                           "message": (resp.text or "")[:500]}}
+    if not isinstance(data, dict):
+        return {"error": {"code": resp.status_code, "type": "backend_error",
+                          "message": f"backend zwrócił {type(data).__name__} zamiast obiektu JSON"}}
+    return data
 
 
 def _safe_int(value, default: int, lo: int, hi: int) -> int:
@@ -941,7 +982,7 @@ async def ollama_web_fetch(request: Request):
         raise HTTPException(status_code=400, detail="Missing 'url' field")
     if not (CFG.get("fetch") or {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Fetch disabled in config")
-    max_chars = (CFG.get("fetch") or {}).get("max_chars", 12000)
+    max_chars = _safe_int((CFG.get("fetch") or {}).get("max_chars", 12000), default=12000, lo=1, hi=10_000_000)
 
     def _fetch():
         downloaded = _fetch_public(url)
@@ -1011,6 +1052,9 @@ async def chat_completions(request: Request):
                 return JSONResponse(content=_safe_json(resp), status_code=resp.status_code)
 
             data = _safe_json(resp)
+            err = data.get("error")
+            if resp.status_code < 400 and isinstance(err, dict) and err.get("type") == "backend_error":
+                return JSONResponse(status_code=502, content=data)
             choices = data.get("choices") if isinstance(data.get("choices"), list) else []
             msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
             msg = msg if isinstance(msg, dict) else {}

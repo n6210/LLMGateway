@@ -431,3 +431,100 @@ def test_resolve_config_path_pyz_uses_argv_dir(wg, monkeypatch, tmp_path):
     monkeypatch.setattr(wg.sys, "argv", [str(pyz)])
     assert Path(wg._resolve_config_path()).resolve() == (tmp_path / "config.yaml").resolve()
 
+
+
+# --- A-bis: fail-closed allowed_ips, prefiksy, typy configu, argumenty ------
+
+def test_parse_allowed_ips_all_invalid_raises(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {"allowed_ips": ["nie-ip", "10.0.0.0/99"]}})
+    with pytest.raises(ValueError, match="fail-closed"):
+        wg.parse_allowed_ips()
+
+
+def test_validate_config_bad_allowed_ip_entry(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {"allowed_ips": ["127.0.0.1", "nie-ip"]},
+        "backends": {"a": {"base_url": "http://a/v1"}},
+    })
+    assert any("allowed_ips" in p and "nie-ip" in p for p in wg._validate_config())
+
+
+def test_validate_config_duplicate_prefix_ignores_disabled(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {
+        "a": {"base_url": "http://a/v1"},
+        "b": {"base_url": "http://b/v1", "prefix": "a", "enabled": False},
+    }})
+    assert not any("ten sam prefiks" in p for p in wg._validate_config())
+
+
+def test_resolve_backend_longest_prefix_wins(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {
+        "a": {"base_url": "http://a/v1"},
+        "b": {"base_url": "http://b/v1", "prefix": "a/b"},
+    }})
+    name, base, model = wg.resolve_backend("a/b/model")
+    assert (name, model) == ("b", "model")
+    name, base, model = wg.resolve_backend("a/model")
+    assert (name, model) == ("a", "model")
+
+
+@pytest.mark.parametrize("extra, needle", [
+    ({"server": {"host": 123}}, "server.host"),
+    ({"server": {"host": "  "}}, "server.host"),
+    ({"search": {"max_results": "pięć"}}, "search.max_results"),
+    ({"search": {"max_results": 0}}, "search.max_results"),
+    ({"fetch": {"max_chars": -50}}, "fetch.max_chars"),
+    ({"fetch": {"max_chars": "abc"}}, "fetch.max_chars"),
+    ({"fetch": {"max_chars": True}}, "fetch.max_chars"),
+])
+def test_validate_config_host_and_tool_numbers(wg, monkeypatch, extra, needle):
+    cfg = {"server": {}, "backends": {"a": {"base_url": "http://a/v1"}}}
+    cfg.update(extra)
+    monkeypatch.setattr(wg, "CFG", cfg)
+    assert any(needle in p for p in wg._validate_config())
+
+
+def test_run_gateway_tool_accepts_dict_arguments(wg):
+    import asyncio
+    # Nieznane narzędzie z danymi jako dict: wcześniej TypeError → 500.
+    assert asyncio.run(wg.run_gateway_tool("srv_nope", {"query": "x"})) == "Unknown tool"
+
+
+class _StubResp:
+    status_code = 200
+    text = "[1,2]"
+
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+def test_safe_json_non_dict_becomes_error_dict(wg):
+    out = wg._safe_json(_StubResp([1, 2]))
+    assert isinstance(out, dict) and out["error"]["type"] == "backend_error"
+
+
+def test_chat_backend_list_response_is_502_not_500(wg, monkeypatch):
+    import httpx as _httpx
+
+    _with_mock_httpx(wg, monkeypatch, lambda req: _httpx.Response(200, json=[1, 2, 3]))
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {"mock": {"base_url": "http://mock/v1"}},
+    })
+    with _client() as client:
+        r = client.post("/v1/chat/completions", json={"model": "mock/m", "messages": []})
+    assert r.status_code == 502
+
+
+def test_web_fetch_bad_max_chars_config_no_500(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {"mock": {"base_url": "http://mock/v1"}},
+        "fetch": {"enabled": True, "max_chars": "abc"},
+    })
+    # max_chars zepsuty w configu: _safe_int daje domyślną, cięcie nie wybucha (było 500).
+    monkeypatch.setattr(wg, "_fetch_public", lambda url: "<html><body><article>" + "hello " * 50 + "</article></body></html>")
+    with _client() as client:
+        r = client.post("/api/web_fetch", json={"url": "https://example.com"})
+    assert r.status_code == 200

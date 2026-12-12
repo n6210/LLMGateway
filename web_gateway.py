@@ -266,6 +266,22 @@ def active_backends() -> dict:
     return {n: c for n, c in CFG.get("backends", {}).items() if c.get("enabled", True)}
 
 
+_UNREACHABLE_WARN_EVERY = 60.0  # [s] throttle ostrzeżeń o nieosiągalnych backendach
+_last_unreachable_warn: dict[str, float] = {}
+
+
+def _warn_unreachable(bname: str, endpoint: str, exc: Exception) -> None:
+    """Ostrzeżenie o nieosiągalnym backendcie, throttlowane do raz na
+    `_UNREACHABLE_WARN_EVERY` sekund na backend+endpoint (listy modeli są
+    odpytywane cyklicznie — bez throttlu log lałby się failami co poll)."""
+    key = f"{bname}:{endpoint}"
+    now = datetime.now(timezone.utc).timestamp()
+    last = _last_unreachable_warn.get(key, 0.0)
+    if now - last >= _UNREACHABLE_WARN_EVERY:
+        _last_unreachable_warn[key] = now
+        log.warning("backend '%s' nieosiągalny (%s): %s", bname, endpoint, exc)
+
+
 def resolve_backend(model_name: str) -> tuple[str, str, str]:
     """Zwraca (nazwa_backendu, base_url, docelowa_nazwa_modelu). Wyłączone backendy są pomijane."""
     backends = active_backends()
@@ -590,7 +606,7 @@ async def openai_models():
                 for m in r.json().get("data", []):
                     combined.append({**m, "id": f"{prefix}{m['id']}", "owned_by": bname})
             except Exception as exc:
-                log.debug("Backend '%s' unreachable for /v1/models: %s", bname, exc)
+                _warn_unreachable(bname, "/v1/models", exc)
     return JSONResponse(content={"object": "list", "data": combined})
 
 
@@ -621,7 +637,7 @@ async def ollama_tags():
                             "details": gguf_details(prefixed),
                         })
             except Exception as exc:
-                log.debug("Backend '%s' unreachable for /api/tags: %s", bname, exc)
+                _warn_unreachable(bname, "/api/tags", exc)
 
     return JSONResponse(content={"models": models_out})
 

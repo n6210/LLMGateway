@@ -11,7 +11,6 @@ import uuid
 from datetime import datetime, timezone
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import httpx2
@@ -89,21 +88,29 @@ def _backend_prefix(bname: str, bcfg: dict) -> str:
     return prefix + "/" if prefix else ""
 
 
+def _server_root(base_url: str) -> str:
+    """Korzeń serwera backendu (bez `/v1`).
+
+    Frontend llama.cpp odwołuje się do pełnych ścieżek względem korzenia serwera
+    (`/v1/models`, `/models/load`, `/props`, `./_app/...`), a `base_url` w configu
+    to baza OpenAI-compat (`<korzeń>/v1`). Zdejmujemy końcowe `/v1`, by dostać korzeń.
+    """
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")]
+    return root or base_url
+
+
 def _backend_native(bcfg: dict) -> str:
     """Natywny (nie-OpenAI) adres backendu Ollama, czyli `base_url` bez `/v1`.
 
-    `native_url` jest OPCJONALNY: domyślnie wyprowadzamy go z `base_url`,
-    odcinając końcowy segment ścieżki `v1` (konwencjonalny element dla
-    OpenAI-kompatybilnego endpointu). Jeśli `base_url` nie kończy się na
-    `v1`, używany jest jako jest.
+    `native_url` jest OPCJONALNY: domyślnie wyprowadzamy go z `base_url`
+    (`_server_root` ocina końcowe `/v1`). Podaj `native_url` tylko, gdy natywny
+    Ollama jest pod zupełnie innym adresem niż endpoint OpenAI-compat.
     """
     if bcfg.get("native_url"):
         return str(bcfg["native_url"]).rstrip("/")
-    scheme, netloc, path = urlsplit(str(bcfg["base_url"]).rstrip("/"))[:3]
-    segs = [s for s in path.split("/") if s]
-    if segs and segs[-1].lower() == "v1":
-        segs.pop()
-    return urlunsplit((scheme, netloc, "/" + "/".join(segs) if segs else "", "", ""))
+    return _server_root(str(bcfg["base_url"]))
 
 
 def _find_webui_backend(name: str) -> str | None:
@@ -111,14 +118,14 @@ def _find_webui_backend(name: str) -> str | None:
 
     Akceptujemy klucz configu (np. `llamacpp1`) lub jego prefiks bez końcowego `/`
     (np. `llamaL`), żeby URL był przyjaźniejszy niezależnie od tego, jak myślisz o
-    backendach. Klucz configu ma pierwszeństwo.
+    backendach. Klucz configu ma pierwszeństwo. Wyłączone backendy (`enabled: false`)
+    są pomijane — nie można ich proxy'ować przez web UI.
     """
-    backends = CFG.get("backends", {})
+    backends = active_backends()
     if name in backends and backends[name].get("webui"):
         return name
     for bname, bcfg in backends.items():
-        prefix = (bcfg.get("prefix") or "").rstrip("/")
-        if prefix and prefix == name and bcfg.get("webui"):
+        if _backend_prefix(bname, bcfg).rstrip("/") == name and bcfg.get("webui"):
             return bname
     return None
 
@@ -137,19 +144,6 @@ def _webui_backend_from_referer(referer: str) -> str | None:
     if not path.startswith("/ui/"):
         return None
     return _find_webui_backend(path[len("/ui/"):].split("/", 1)[0])
-
-
-def _server_root(base_url: str) -> str:
-    """Korzeń serwera backendu (bez `/v1`).
-
-    Frontend llama.cpp odwołuje się do pełnych ścieżek względem korzenia serwera
-    (`/v1/models`, `/models/load`, `/props`, `./_app/...`), a `base_url` w configu
-    to baza OpenAI-compat (`<korzeń>/v1`). Zdejmujemy końcowe `/v1`, by dostać korzeń.
-    """
-    root = base_url.rstrip("/")
-    if root.endswith("/v1"):
-        root = root[: -len("/v1")]
-    return root or base_url
 
 
 async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
@@ -219,6 +213,13 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
     if not backends:
         raise HTTPException(status_code=503, detail="Brak aktywnych backendów (wszystkie enabled: false)")
     first_name, first_cfg = next(iter(backends.items()))
+    # Brak prefiksu → pierwszy backend. To wygodne przy jednym backendie, ale przy
+    # wielu cicho myli (literówka w nazwie modelu = żądanie do przypadkowego serwera),
+    # więc przy kilku backendach ostrzegamy w logu.
+    if len(backends) > 1:
+        prefixes = ", ".join(_backend_prefix(n, c) for n, c in backends.items())
+        log.warning("model '%s' nie ma prefiksu — trafia do pierwszego backendu '%s' (dostępne prefiksy: %s)",
+                    model_name, first_name, prefixes)
     return first_name, first_cfg["base_url"].rstrip("/"), model_name
 
 
@@ -349,7 +350,11 @@ async def ip_allowlist_middleware(request: Request, call_next):
 async def webui_referer_middleware(request: Request, call_next):
     """Routuje bezwzględne URL-e API frontendu llama.cpp (`/v1/models`, `/models/load`,
     `/tokenize`, `/tools`…) po Refererze strony `/ui/<backend>/`, żeby frontend
-    rozmawiał z konkretnym serwerem; żądania względne (`./v1/...`) idą przez prefiks."""
+    rozmawiał z konkretnym serwerem; żądania względne (`./v1/...`) idą przez prefiks.
+
+    Allowlista IP jest tu powtórzona celowo: ten middleware skraca do `_proxy_to_backend`
+    bez `call_next`, więc wewnętrzny `ip_allowlist_middleware` nigdy by nie odpalił.
+    """
     client_ip = request.client.host if request.client else ""
     if not _ip_allowed(client_ip):
         log.warning("403 — IP %s nie w allowed_ips (%s)", client_ip or "brak", request.url.path)
@@ -430,6 +435,24 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
     return "Unknown tool"
 
 
+async def _json_body(request: Request) -> dict:
+    """Ciało żądania jako dict; nieprawidłowy JSON → 400 zamiast nieobsłużonego tracebacku."""
+    try:
+        return await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Nieprawidłowe żądanie JSON: {exc}")
+
+
+def _safe_json(resp: httpx.Response) -> dict:
+    """Treść odpowiedzi backendu jako dict; jeśli backend nie zwrócił JSON,
+    pakujemytek w czytelny błąd zamiast nieobsłużonego tracebacku."""
+    try:
+        return resp.json()
+    except Exception:
+        return {"error": {"code": resp.status_code, "type": "backend_error",
+                          "message": (resp.text or "")[:500]}}
+
+
 def _gen_timeout() -> httpx.Timeout:
     """Timeout dla żądań generowania (LLM).
 
@@ -438,7 +461,7 @@ def _gen_timeout() -> httpx.Timeout:
     300 s kończyło się `httpx.ReadTimeout`. Wartość `0`/`null` = bez limitu
     odczytu (tylko connect/write/pool mają limity).
     """
-    raw = CFG["server"].get("request_timeout", 1800)
+    raw = CFG.get("server", {}).get("request_timeout", 1800)
     read = None if raw in (None, 0) else float(raw)
     return httpx.Timeout(read, connect=30.0, write=60.0, pool=60.0)
 
@@ -512,7 +535,7 @@ async def ollama_tags():
 @app.post("/api/show")
 async def ollama_show(request: Request):
     """Obsługuje zapytania klientów Ollama o metadane wybranego modelu."""
-    body = await request.json()
+    body = await _json_body(request)
     raw_model = body.get("name") or body.get("model") or ""
     bname, _, target_model = resolve_backend(raw_model)
     bcfg = CFG["backends"].get(bname, {})
@@ -521,7 +544,7 @@ async def ollama_show(request: Request):
         native = _backend_native(bcfg)
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(f"{native}/api/show", json={**body, "name": target_model, "model": target_model})
-            return JSONResponse(content=r.json(), status_code=r.status_code)
+            return JSONResponse(content=_safe_json(r), status_code=r.status_code)
 
     return JSONResponse(content={
         "modelfile": f"FROM {target_model}",
@@ -534,7 +557,7 @@ async def ollama_show(request: Request):
 @app.post("/api/web_search")
 async def ollama_web_search(request: Request):
     """Endpoint zgodny z ollama.com/api/web_search: POST {query, max_results} -> {results: [{title, url, content}]}."""
-    body = await request.json()
+    body = await _json_body(request)
     query = body.get("query") or ""
     if not query:
         raise HTTPException(status_code=400, detail="Missing 'query' field")
@@ -561,7 +584,7 @@ async def ollama_web_search(request: Request):
 @app.post("/api/web_fetch")
 async def ollama_web_fetch(request: Request):
     """Endpoint zgodny z ollama.com/api/web_fetch: POST {url} -> {title, content, links}."""
-    body = await request.json()
+    body = await _json_body(request)
     url = body.get("url") or ""
     if not url:
         raise HTTPException(status_code=400, detail="Missing 'url' field")
@@ -596,7 +619,7 @@ async def ollama_web_fetch(request: Request):
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
-    body = await request.json()
+    body = await _json_body(request)
     want_stream = body.get("stream", False)
     raw_model = body.get("model", "")
     if not raw_model:
@@ -643,10 +666,11 @@ async def chat_completions(request: Request):
                     "message": f"Backend '{base_url}' niedostępny: {type(exc).__name__}: {exc}",
                 }})
             if resp.status_code >= 400:
-                return JSONResponse(content=resp.json(), status_code=resp.status_code)
+                return JSONResponse(content=_safe_json(resp), status_code=resp.status_code)
 
-            data = resp.json()
-            msg = data.get("choices", [{}])[0].get("message", {})
+            data = _safe_json(resp)
+            choices = data.get("choices") or [{}]
+            msg = choices[0].get("message", {})
             tool_calls = msg.get("tool_calls") or []
             srv_calls = [tc for tc in tool_calls if tc.get("function", {}).get("name") in gateway_tool_names]
 

@@ -66,10 +66,12 @@ def _validate_config() -> list[str]:
                 problems.append(f"backend '{bname}': 'enabled' musi być true/false")
             if bcfg.get("webui") and btype == "ollama":
                 problems.append(f"backend '{bname}': 'webui: true' nie ma sensu dla type=ollama (Ollama nie ma web UI)")
-    server = CFG.get("server", {})
-    if not isinstance(server, dict):
+    if "server" not in CFG:
+        problems.append("sekcja 'server' jest wymagana (host/port)")
+    server = CFG.get("server")
+    if server is not None and not isinstance(server, dict):
         problems.append("sekcja 'server' musi być słownikiem")
-    else:
+    elif isinstance(server, dict):
         if "port" in server and not isinstance(server["port"], int):
             problems.append("server.port musi być liczbą całkowitą")
         rt = server.get("request_timeout")

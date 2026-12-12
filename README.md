@@ -1,6 +1,6 @@
 # LLMProxy — bramka OpenAI/Ollama dla llama.cpp i Ollama
 
-**Wersja: 1.0.0** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway) · tag `v1.0.0`
+**Wersja: 1.3.1** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway) · tag `v1.3.1`
 
 Jedno API, wielu backendów. Bramka (FastAPI) agreguje serwery **llama.cpp** i **Ollama**
 pod jeden adres i wystawia je jako:
@@ -20,7 +20,7 @@ po stronie serwera — modele nie muszą mieć własnego mechanizmu tool calling
 
 ```
                     ┌──────────────────────────────────────────┐
- opencode / SDK ──▶│  web_gateway.py  (port 4000)             │
+ opencode / SDK ──▶ │  web_gateway.py  (port 4000)             │
                     │                                          │
                     │  routing po prefiksie nazwy modelu:      │
                     │    llamaL/…  → llama.cpp  :9931          │
@@ -48,7 +48,7 @@ konfigurowalne, więc można spinąć dowolną liczbę serwerów tego samego typ
 | `/v1/chat/completions` | POST | OpenAI | Chat z automatycznym tool loopem (stream i non-stream) |
 | `/api/web_search` | POST | Ollama-compatible | Wyszukiwanie sieciowe (DDG) |
 | `/api/web_fetch` | POST | Ollama-compatible | Pobranie i ekstrakcja treści strony |
-| `/version` | GET | JSON | Wersja bramki: `{"version": "1.0.0", "name": "LLMGateway"}` |
+| `/version` | GET | JSON | Wersja bramki: `{"version": "1.3.1", "name": "LLMGateway"}` |
 
 ### `/api/tags` — wymagane metadane
 

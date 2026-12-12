@@ -19,9 +19,10 @@ def test_backend_prefix_custom_with_trailing_slash(wg):
     assert wg._backend_prefix("llamaL", {"prefix": "L/"}) == "L/"
 
 
-def test_backend_prefix_empty_string_is_no_prefix(wg):
-    # Pusty prefix nie może zamienić się w "/" łapiący wszystko.
-    assert wg._backend_prefix("llamaL", {"prefix": ""}) == ""
+def test_backend_prefix_empty_string_falls_back_to_key(wg):
+    # Pusty/blank prefix traktujemy jak brak → klucz backendu (nie cicha pułapka).
+    assert wg._backend_prefix("llamaL", {"prefix": ""}) == "llamaL/"
+    assert wg._backend_prefix("llamaL", {"prefix": "   "}) == "llamaL/"
 
 
 # --- _backend_native --------------------------------------------------------

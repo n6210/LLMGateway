@@ -156,7 +156,7 @@ def _backend_prefix(bname: str, bcfg: dict) -> str:
     `prefix: "llamaL"` i `prefix: "llamaL/"` są równoważne.
     """
     prefix = bcfg.get("prefix")
-    if prefix is None:
+    if prefix is None or not str(prefix).strip():
         prefix = bname
     prefix = str(prefix).strip().rstrip("/")
     return prefix + "/" if prefix else ""

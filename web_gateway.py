@@ -73,6 +73,21 @@ def _ip_allowed(client_ip: str) -> bool:
     return any(addr in net for net, _ in ALLOWED_IPS)
 
 
+def _backend_prefix(bname: str, bcfg: dict) -> str:
+    """Prefix modeli backendu, zawsze z końcowym `/`.
+
+    Domyślnie (gdy w configu brak `prefix`) to **klucz backendu** — np. klucz
+    `llamacpp1` daje prefix `llamacpp1/`. `prefix` jest opcjonalny: podaj go tylko,
+    gdy chcesz inny niż klucz. Końcowy `/` można pominąć — dodamy go sami, więc
+    `prefix: "llamaL"` i `prefix: "llamaL/"` są równoważne.
+    """
+    prefix = bcfg.get("prefix")
+    if prefix is None:
+        prefix = bname
+    prefix = str(prefix).strip().rstrip("/")
+    return prefix + "/" if prefix else ""
+
+
 def _find_webui_backend(name: str) -> str | None:
     """Klucz configu backendu dla identifiera z URL-a `/ui/<identifier>/`.
 
@@ -178,7 +193,7 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
     """Zwraca (nazwa_backendu, base_url, docelowa_nazwa_modelu). Wyłączone backendy są pomijane."""
     backends = active_backends()
     for bname, bcfg in backends.items():
-        prefix = bcfg.get("prefix", "")
+        prefix = _backend_prefix(bname, bcfg)
         if prefix and model_name.startswith(prefix):
             return bname, bcfg["base_url"].rstrip("/"), model_name[len(prefix):]
     if not backends:
@@ -414,7 +429,7 @@ async def openai_models():
     combined = []
     async with httpx.AsyncClient(timeout=5.0) as client:
         for bname, bcfg in active_backends().items():
-            prefix = bcfg.get("prefix", "")
+            prefix = _backend_prefix(bname, bcfg)
             try:
                 r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
                 for m in r.json().get("data", []):
@@ -430,7 +445,7 @@ async def ollama_tags():
     models_out = []
     async with httpx.AsyncClient(timeout=5.0) as client:
         for bname, bcfg in active_backends().items():
-            prefix = bcfg.get("prefix", "")
+            prefix = _backend_prefix(bname, bcfg)
             try:
                 if bcfg.get("type") == "ollama":
                     native = bcfg.get("native_url", "http://127.0.0.1:11434").rstrip("/")

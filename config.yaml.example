@@ -16,14 +16,16 @@ backends:
   llamacpp:
     type: "openai"
     base_url: "http://ADRES_LLAMACPP:9931/v1"  # np. http://192.168.1.10:9931/v1
-    prefix: "llama/"
+    prefix: "llama/"        # OPCJONALNY: domyślnie = klucz backendu (tu "llamacpp/").
+                            # Końcowy "/" można pominąć — bramka doda go sam.
+                            # Modele będą miały nazwy llama/<model>.
     enabled: true              # false = wyłącz backend (modeli nie będzie w liście)
     webui: true               # wystaw wbudowane web UI llama.cpp pod /ui/<backend>/
   ollama:
     type: "ollama"
     base_url: "http://ADRES_OLLAMY:11434/v1"   # np. http://192.168.1.10:11434/v1
     native_url: "http://ADRES_OLLAMY:11434"
-    prefix: "ollama/"
+    prefix: "ollama/"        # OPCJONALNY (jak wyżej); podaj tylko, gdy chcesz inny niż klucz
     enabled: true
     # webui: true             # (Ollama nie ma tego web UI — zostaw wyłączone)
 

@@ -127,9 +127,13 @@ mcp_servers:
   backendu niezależnie, `/api/tags` iteruje po wszystkich (nazwy backendów
   mogą być dowolne — `llamacpp`, `llamacpp1`, …). Flaga **`enabled: false`**
   wyłącza dany backend: nie pojawia się w `/api/tags`, `/v1/models` ani w
-  routingu (domyślnie `true`, więc stare configy działają bez zmian).
+  routingu (domyślnie `true`, więc stare configi działają bez zmian).
   Flaga **`webui: true`** (dla backendów llama.cpp) wystawia ich wbudowane
   web UI pod `/ui/<backend>/` — patrz sekcja [Web UI llama.cpp](#web-ui-llamacpp).
+- **prefix** (modeli) — **opcjonalny**. Gdy go brak, domyślnie jest **kluczem
+  backendu** (np. klucz `llamacpp1` → modele `llamacpp1/<model>`). Podaj go tylko,
+  gdy chcesz inny niż klucz. **Końcowy `/` można pominąć** — bramka sam go dodaje,
+  więc `prefix: "llamaL"` i `prefix: "llamaL/"` są równoważne (również z odstępem).
 - **mcp_servers** — narzędzia serwerów MCP trafiają do żądania jako
   `srv_<nazwa-serwera>_<nazwa-narzędzia>`. Połączenia są nawiązywane przy
   starcie; awaria jednego serwera nie wywraca bramy (warning w logach).

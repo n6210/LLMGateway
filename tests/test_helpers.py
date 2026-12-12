@@ -117,6 +117,34 @@ def test_ip_allowed_ipv4_mapped_ipv6(wg, monkeypatch):
     assert wg._ip_allowed("::ffff:8.8.8.8") is False
 
 
+# --- SSRF: _is_blocked_ip / _validate_public_url ---------------------------
+
+@pytest.mark.parametrize("ip", [
+    "127.0.0.1", "10.1.2.3", "172.16.5.5", "192.168.10.1",
+    "169.254.169.254", "0.0.0.0", "::1", "::ffff:127.0.0.1",
+])
+def test_is_blocked_ip_blocks_local(wg, ip):
+    assert wg._is_blocked_ip(ipaddress.ip_address(ip)) is True
+
+
+@pytest.mark.parametrize("ip", ["8.8.8.8", "1.1.1.1", "93.184.216.34"])
+def test_is_blocked_ip_allows_public(wg, ip):
+    assert wg._is_blocked_ip(ipaddress.ip_address(ip)) is False
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:4000/version",
+    "http://169.254.169.254/latest/meta-data",
+    "http://192.168.10.1/",
+    "http://[::1]/",
+    "file:///etc/passwd",
+    "ftp://example.com/x",
+])
+def test_validate_public_url_blocks(wg, url):
+    with pytest.raises(wg.BlockedURLError):
+        wg._validate_public_url(url)
+
+
 # --- resolve_backend --------------------------------------------------------
 
 def _cfg_two_backends():

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import socket
 import uuid
 from datetime import datetime, timezone
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -537,7 +538,7 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
         max_chars = CFG.get("fetch", {}).get("max_chars", 12000)
 
         def _fetch():
-            downloaded = trafilatura.fetch_url(url)
+            downloaded = _fetch_public(url)
             return trafilatura.extract(downloaded, output_format="markdown") if downloaded else None
 
         try:
@@ -596,6 +597,61 @@ def _as_list_of_dicts(value) -> list[dict]:
     if not isinstance(value, list):
         return []
     return [v for v in value if isinstance(v, dict)]
+
+
+class BlockedURLError(ValueError):
+    """URL wskazuje na sieć prywatną/lokalną lub niedozwolony schemat (SSRF)."""
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Czy adres jest prywatny/lokalny (blokada SSRF). IPv4-mapped IPv6 mapujemy
+    do IPv4, żeby `::ffff:127.0.0.1` też był rozpoznany jako loopback."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
+def _validate_public_url(url: str) -> None:
+    """Odrzuca URL spoza http/https lub kierujący na sieć prywatną/lokalną.
+    Rozwiązuje nazwę hosta i sprawdza KAŻDY uzyskany adres."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise BlockedURLError("dozwolone są tylko adresy http/https")
+    host = parsed.hostname
+    if not host:
+        raise BlockedURLError("brak hosta w URL")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise BlockedURLError(f"nie można rozwiązać hosta '{host}': {exc}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if _is_blocked_ip(ip):
+            raise BlockedURLError(f"'{host}' ({ip}) to sieć prywatna/lokalna — zablokowane")
+
+
+def _fetch_public(url: str) -> str | None:
+    """Pobiera URL z walidacją SSRF na KAŻDYM kroku przekierowań (bez podążania
+    `follow_redirects`, bo publiczny URL mógłby przekierować do 127.0.0.1)."""
+    with httpx.Client(
+        follow_redirects=False,
+        timeout=15.0,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; LLMGateway)"},
+    ) as client:
+        current = url
+        for _ in range(6):
+            _validate_public_url(current)
+            resp = client.get(current)
+            if resp.is_redirect:
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                current = str(resp.url.join(location))
+                continue
+            resp.raise_for_status()
+            return resp.text
+    raise BlockedURLError("zbyt wiele przekierowań")
 
 
 def _upstream_error(exc: Exception, base_url: str) -> JSONResponse:
@@ -788,7 +844,7 @@ async def ollama_web_fetch(request: Request):
     max_chars = CFG.get("fetch", {}).get("max_chars", 12000)
 
     def _fetch():
-        downloaded = trafilatura.fetch_url(url)
+        downloaded = _fetch_public(url)
         if not downloaded:
             return None
         meta = trafilatura.extract_metadata(downloaded)
@@ -797,6 +853,8 @@ async def ollama_web_fetch(request: Request):
 
     try:
         out = await asyncio.to_thread(_fetch)
+    except BlockedURLError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Fetch error: {exc}")
 

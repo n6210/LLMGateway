@@ -82,10 +82,13 @@ def _validate_config() -> list[str]:
         problems.append("'mcp_servers' musi być słownikiem")
     else:
         for sname, scfg in mcp.items():
-            transport = (scfg or {}).get("transport", "stdio")
-            if transport == "stdio" and not (scfg or {}).get("command"):
+            if not isinstance(scfg, dict):
+                problems.append(f"mcp '{sname}': wpis musi być słownikiem")
+                continue
+            transport = scfg.get("transport", "stdio")
+            if transport == "stdio" and not scfg.get("command"):
                 problems.append(f"mcp '{sname}': stdio wymaga 'command'")
-            elif transport == "http" and not (scfg or {}).get("url"):
+            elif transport == "http" and not scfg.get("url"):
                 problems.append(f"mcp '{sname}': transport=http wymaga 'url'")
     return problems
 

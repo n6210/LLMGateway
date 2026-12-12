@@ -145,7 +145,9 @@ async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
     fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in _REQ_STRIP_HEADERS}
     body = await request.body()
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0))
+    # read=None: web UI llama.cpp trzyma długie połączenia SSE (/models/sse); przy
+    # 300 s read-timeout bezczynny strumień rzucał httpx.ReadTimeout (ślad w logu).
+    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, read=None))
     try:
         upstream = client.build_request(request.method, target, headers=fwd_headers, content=body if body else None)
         resp = await client.send(upstream, stream=True)
@@ -632,5 +634,8 @@ async def chat_completions(request: Request):
 if __name__ == "__main__":
     import uvicorn
     srv = CFG["server"]
-    uvicorn.run(app, host=srv.get("host", "0.0.0.0"), port=srv.get("port", 4000))
+    # timeout_graceful_shutdown: bez tego uvicorn czeka w nieskończoność na otwarte
+    # połączenia (web UI llama.cpp trzyma SSE /models/sse) → restart "wisi".
+    uvicorn.run(app, host=srv.get("host", "0.0.0.0"), port=srv.get("port", 4000),
+                timeout_graceful_shutdown=srv.get("graceful_shutdown", 10))
     

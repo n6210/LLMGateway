@@ -174,3 +174,16 @@ def test_validate_config_non_dict_mcp_entry(wg, monkeypatch):
     })
     problems = wg._validate_config()
     assert any("mcp 'zly'" in p for p in problems)
+
+
+# --- throttle warningu "model bez prefiksu" --------------------------------
+
+def test_no_prefix_warning_is_throttled_per_model(wg, monkeypatch, caplog):
+    monkeypatch.setattr(wg, "_last_no_prefix_warn", {})
+    with caplog.at_level("WARNING", logger="web_gateway"):
+        for _ in range(3):
+            wg._warn_no_prefix("typo-model", "a", "A/, B/")
+        wg._warn_no_prefix("inny-model", "a", "A/, B/")
+    msgs = [r.message for r in caplog.records if "nie ma prefiksu" in r.message]
+    assert len(msgs) == 2  # 1 dla każdego modelu, nie 3+1
+

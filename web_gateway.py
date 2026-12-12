@@ -279,6 +279,20 @@ def active_backends() -> dict:
 _UNREACHABLE_WARN_EVERY = 60.0  # [s] throttle ostrzeżeń o nieosiągalnych backendach
 _last_unreachable_warn: dict[str, float] = {}
 
+_NO_PREFIX_WARN_EVERY = 60.0  # [s] throttle ostrzeżeń "model bez prefiksu"
+_last_no_prefix_warn: dict[str, float] = {}
+
+
+def _warn_no_prefix(model_name: str, first_name: str, prefixes: str) -> None:
+    """Ostrzeżenie o modelu bez prefiksu, throttlowane per nazwa modelu
+    (`_NO_PREFIX_WARN_EVERY` s) — klient z literówką w pętli nie zapcha logu."""
+    now = datetime.now(timezone.utc).timestamp()
+    last = _last_no_prefix_warn.get(model_name, 0.0)
+    if now - last >= _NO_PREFIX_WARN_EVERY:
+        _last_no_prefix_warn[model_name] = now
+        log.warning("model '%s' nie ma prefiksu — trafia do pierwszego backendu '%s' (dostępne prefiksy: %s)",
+                    model_name, first_name, prefixes)
+
 
 def _warn_unreachable(bname: str, endpoint: str, exc: Exception) -> None:
     """Ostrzeżenie o nieosiągalnym backendcie, throttlowane do raz na
@@ -307,8 +321,7 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
     # więc przy kilku backendach ostrzegamy w logu.
     if len(backends) > 1:
         prefixes = ", ".join(_backend_prefix(n, c) for n, c in backends.items())
-        log.warning("model '%s' nie ma prefiksu — trafia do pierwszego backendu '%s' (dostępne prefiksy: %s)",
-                    model_name, first_name, prefixes)
+        _warn_no_prefix(model_name, first_name, prefixes)
     return first_name, first_cfg["base_url"].rstrip("/"), model_name
 
 

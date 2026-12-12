@@ -237,6 +237,11 @@ async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
         try:
             async for chunk in resp.aiter_bytes():
                 yield chunk
+        except httpx.HTTPError as exc:
+            # Klient dostał już nagłówki — nie da się zmienić statusu. Logujemy
+            # i kończymy strumień zamiast rzucać traceback przez ASGI.
+            log.warning("web UI proxy: strumień z '%s' przerwany: %s: %s",
+                        backend_name, type(exc).__name__, exc)
         finally:
             await resp.aclose()
             await client.aclose()

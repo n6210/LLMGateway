@@ -30,7 +30,70 @@ log = logging.getLogger("web_gateway")
 __version__ = "1.2.0"
 
 CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
-CFG = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+
+try:
+    CFG = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+except FileNotFoundError:
+    log.error("Brak pliku configu: %s — skopiuj config.yaml.example do config.yaml", CONFIG_PATH)
+    raise SystemExit(1)
+except yaml.YAMLError as exc:
+    log.error("Nieprawidłowy YAML w %s: %s", CONFIG_PATH, exc)
+    raise SystemExit(1)
+
+
+def _validate_config() -> list[str]:
+    """Zbiera problemy z configem (brakujące/nieprawidłowe pola) zamiast pozwalać
+    im wybuchnąć surowym KeyError/tracebackem przy pierwszym żądaniu."""
+    problems: list[str] = []
+    if not isinstance(CFG.get("backends"), dict) or not CFG.get("backends"):
+        problems.append("sekcja 'backends' jest wymagana i nie może być pusta")
+    else:
+        for bname, bcfg in CFG["backends"].items():
+            if not isinstance(bcfg, dict):
+                problems.append(f"backend '{bname}': wpis musi być słownikiem")
+                continue
+            base = bcfg.get("base_url")
+            if not base or not isinstance(base, str):
+                problems.append(f"backend '{bname}': wymagane 'base_url' (string)")
+            elif not base.startswith(("http://", "https://")):
+                problems.append(f"backend '{bname}': 'base_url' musi zaczynać się od http:// lub https://")
+            btype = bcfg.get("type", "openai")
+            if btype not in ("openai", "ollama"):
+                problems.append(f"backend '{bname}': 'type' musi być 'openai' lub 'ollama' (jest: {btype!r})")
+            if bcfg.get("prefix") is not None and not isinstance(bcfg.get("prefix"), str):
+                problems.append(f"backend '{bname}': 'prefix' musi być stringiem")
+            if "enabled" in bcfg and not isinstance(bcfg["enabled"], bool):
+                problems.append(f"backend '{bname}': 'enabled' musi być true/false")
+            if bcfg.get("webui") and btype == "ollama":
+                problems.append(f"backend '{bname}': 'webui: true' nie ma sensu dla type=ollama (Ollama nie ma web UI)")
+    server = CFG.get("server", {})
+    if not isinstance(server, dict):
+        problems.append("sekcja 'server' musi być słownikiem")
+    else:
+        if "port" in server and not isinstance(server["port"], int):
+            problems.append("server.port musi być liczbą całkowitą")
+        rt = server.get("request_timeout")
+        if rt is not None and rt != 0 and not isinstance(rt, (int, float)):
+            problems.append("server.request_timeout musi być liczbą (lub 0 = bez limitu)")
+    mcp = CFG.get("mcp_servers") or {}
+    if not isinstance(mcp, dict):
+        problems.append("'mcp_servers' musi być słownikiem")
+    else:
+        for sname, scfg in mcp.items():
+            transport = (scfg or {}).get("transport", "stdio")
+            if transport == "stdio" and not (scfg or {}).get("command"):
+                problems.append(f"mcp '{sname}': stdio wymaga 'command'")
+            elif transport == "http" and not (scfg or {}).get("url"):
+                problems.append(f"mcp '{sname}': transport=http wymaga 'url'")
+    return problems
+
+
+_PROBLEMS = _validate_config()
+if _PROBLEMS:
+    log.error("Config %s wymaga poprawek:", CONFIG_PATH)
+    for p in _PROBLEMS:
+        log.error("  - %s", p)
+    raise SystemExit(1)
 
 
 def parse_allowed_ips() -> list[tuple[ipaddress._BaseNetwork, str]]:
@@ -453,6 +516,37 @@ def _safe_json(resp: httpx.Response) -> dict:
                           "message": (resp.text or "")[:500]}}
 
 
+def _safe_int(value, default: int, lo: int, hi: int) -> int:
+    """Bezpieczna konwersja pola żądania na int w zakresie [lo, hi].
+
+    Klient może wysłać `"abc"`, `null`, `3.7` lub ujemną liczbę — zamiast
+    ValueError/TypeError (→ traceback 500) dostajemy domyślną wartość przyciętą
+    do zakresu.
+    """
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(n, hi))
+
+
+def _upstream_error(exc: Exception, base_url: str) -> JSONResponse:
+    """Błąd połączenia/z timeoutem backendu → czytelna odpowiedź (504/502)
+    zamiast nieobsłużonego tracebacku ASGI."""
+    if isinstance(exc, httpx.TimeoutException):
+        log.warning("backend '%s' nie odpowiedział w czasie: %s", base_url, exc)
+        return JSONResponse(status_code=504, content={"error": {
+            "code": 504, "type": "timeout",
+            "message": f"Backend '{base_url}' nie odpowiedział w czasie ({type(exc).__name__}). "
+                       f"Zwiększ server.request_timeout w configu.",
+        }})
+    log.warning("błąd połączenia z backendem '%s': %s", base_url, exc)
+    return JSONResponse(status_code=502, content={"error": {
+        "code": 502, "type": "upstream_error",
+        "message": f"Backend '{base_url}' niedostępny: {type(exc).__name__}: {exc}",
+    }})
+
+
 def _gen_timeout() -> httpx.Timeout:
     """Timeout dla żądań generowania (LLM).
 
@@ -542,9 +636,12 @@ async def ollama_show(request: Request):
 
     if bcfg.get("type") == "ollama":
         native = _backend_native(bcfg)
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(f"{native}/api/show", json={**body, "name": target_model, "model": target_model})
-            return JSONResponse(content=_safe_json(r), status_code=r.status_code)
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.post(f"{native}/api/show", json={**body, "name": target_model, "model": target_model})
+        except httpx.HTTPError as exc:
+            return _upstream_error(exc, native)
+        return JSONResponse(content=_safe_json(r), status_code=r.status_code)
 
     return JSONResponse(content={
         "modelfile": f"FROM {target_model}",
@@ -563,7 +660,7 @@ async def ollama_web_search(request: Request):
         raise HTTPException(status_code=400, detail="Missing 'query' field")
     if not CFG.get("search", {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Search disabled in config")
-    limit = max(1, min(int(body.get("max_results", 5)), 10))
+    limit = _safe_int(body.get("max_results"), default=5, lo=1, hi=10)
 
     def _ddg():
         with DDGS() as ddgs:

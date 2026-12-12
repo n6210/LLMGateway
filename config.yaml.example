@@ -17,11 +17,13 @@ backends:
     type: "openai"
     base_url: "http://ADRES_LLAMACPP:9931/v1"  # np. http://192.168.1.10:9931/v1
     prefix: "llama/"
+    enabled: true              # false = wyłącz backend (modeli nie będzie w liście)
   ollama:
     type: "ollama"
     base_url: "http://ADRES_OLLAMY:11434/v1"   # np. http://192.168.1.10:11434/v1
     native_url: "http://ADRES_OLLAMY:11434"
     prefix: "ollama/"
+    enabled: true
 
 search:
   enabled: true

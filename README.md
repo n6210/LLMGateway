@@ -95,6 +95,7 @@ backends:
     type: "openai"              # "openai" | "ollama"
     base_url: "http://127.0.0.1:9931/v1"
     prefix: "llamaL/"           # nazwy modeli: llamaL/<model>
+    enabled: true               # false = wyłącz backend (pomijany w routingu i listach)
   llamacpp2:
     type: "openai"
     base_url: "http://127.0.0.1:9932/v1"
@@ -124,7 +125,9 @@ mcp_servers:
 
 - **backendy** — dowolna liczba; routing po prefiksie działa dla każdego
   backendu niezależnie, `/api/tags` iteruje po wszystkich (nazwy backendów
-  mogą być dowolne — `llamacpp`, `llamacpp1`, …).
+  mogą być dowolne — `llamacpp`, `llamacpp1`, …). Flaga **`enabled: false`**
+  wyłącza dany backend: nie Apareja w `/api/tags`, `/v1/models` ani w
+  routingu (domyślnie `true`, więc stare configy działają bez zmian).
 - **mcp_servers** — narzędzia serwerów MCP trafiają do żądania jako
   `srv_<nazwa-serwera>_<nazwa-narzędzia>`. Połączenia są nawiązywane przy
   starcie; awaria jednego serwera nie wywraca bramy (warning w logach).

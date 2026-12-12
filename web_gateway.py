@@ -73,13 +73,20 @@ def gguf_details(model_name: str) -> dict:
     }
 
 
+def active_backends() -> dict:
+    """Backendy z `enabled != false` (domyślnie włączony)."""
+    return {n: c for n, c in CFG.get("backends", {}).items() if c.get("enabled", True)}
+
+
 def resolve_backend(model_name: str) -> tuple[str, str, str]:
-    """Zwraca (nazwa_backendu, base_url, docelowa_nazwa_modelu)."""
-    backends = CFG.get("backends", {})
+    """Zwraca (nazwa_backendu, base_url, docelowa_nazwa_modelu). Wyłączone backendy są pomijane."""
+    backends = active_backends()
     for bname, bcfg in backends.items():
         prefix = bcfg.get("prefix", "")
         if prefix and model_name.startswith(prefix):
             return bname, bcfg["base_url"].rstrip("/"), model_name[len(prefix):]
+    if not backends:
+        raise HTTPException(status_code=503, detail="Brak aktywnych backendów (wszystkie enabled: false)")
     first_name, first_cfg = next(iter(backends.items()))
     return first_name, first_cfg["base_url"].rstrip("/"), model_name
 
@@ -176,6 +183,9 @@ async def lifespan(app: FastAPI):
             log.warning("Failed to connect MCP '%s': %s", srv_name, exc)
 
     gateway_tools = tools
+    disabled = [n for n, c in CFG.get("backends", {}).items() if not c.get("enabled", True)]
+    if disabled:
+        log.info("wyłączone backendy: %s", ", ".join(disabled))
     if ALLOWED_IPS:
         for net, comment in ALLOWED_IPS:
             log.info("dozwolone IP: %s%s", net, f" ({comment})" if comment else "")
@@ -273,7 +283,7 @@ async def openai_models():
     """Zwraca połączoną listę modeli z llama.cpp (:9931) i Ollama (:11434) w formacie OpenAI."""
     combined = []
     async with httpx.AsyncClient(timeout=5.0) as client:
-        for bname, bcfg in CFG.get("backends", {}).items():
+        for bname, bcfg in active_backends().items():
             prefix = bcfg.get("prefix", "")
             try:
                 r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
@@ -289,7 +299,7 @@ async def ollama_tags():
     """Zwraca połączoną listę modeli ze wszystkich backendów w natywnym formacie Ollamy (/api/tags)."""
     models_out = []
     async with httpx.AsyncClient(timeout=5.0) as client:
-        for bname, bcfg in CFG.get("backends", {}).items():
+        for bname, bcfg in active_backends().items():
             prefix = bcfg.get("prefix", "")
             try:
                 if bcfg.get("type") == "ollama":

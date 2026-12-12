@@ -296,3 +296,56 @@ def test_open_stream_200_is_sse(wg, monkeypatch):
     assert resp.status_code == 200
     assert resp.media_type == "text/event-stream"
 
+
+# --- walidacja typów żądań (nie-dict JSON, złe pola) -----------------------
+
+def test_tool_fn_name_handles_broken_entries(wg):
+    assert wg._tool_fn_name({"function": {"name": "x"}}) == "x"
+    assert wg._tool_fn_name({"function": None}) is None
+    assert wg._tool_fn_name({"function": {"name": 1}}) is None
+    assert wg._tool_fn_name("nie-dict") is None
+
+
+def test_resolve_backend_rejects_non_string_model(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", _cfg_two_backends())
+    import pytest as _pytest
+    with _pytest.raises(wg.HTTPException) as exc:
+        wg.resolve_backend(123)
+    assert exc.value.status_code == 400
+
+
+def test_run_gateway_tool_rejects_non_object_args(wg):
+    import asyncio
+    out = asyncio.run(wg.run_gateway_tool("srv_ddg_search", "[1, 2]"))
+    assert "JSON object" in out
+
+
+def _client():
+    from fastapi.testclient import TestClient
+
+    import web_gateway as _wg
+    return TestClient(_wg.app)
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/v1/chat/completions", []),
+    ("/v1/chat/completions", {"model": 123, "messages": []}),
+    ("/api/show", {"name": 123}),
+    ("/api/web_search", []),
+    ("/api/web_fetch", []),
+])
+def test_bad_json_types_return_400(wg, path, body):
+    with _client() as client:
+        r = client.post(path, json=body)
+    assert r.status_code == 400
+
+
+def test_broken_tool_entry_does_not_500(wg):
+    # `{"function": null}` jest pomijane; żądanie idzie dalej
+    # (w testach backend nieosiągalny → 502, ale nigdy 500).
+    with _client() as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "m", "messages": [], "tools": [{"function": None}],
+        })
+    assert r.status_code != 500
+

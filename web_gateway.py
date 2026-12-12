@@ -342,6 +342,8 @@ def _warn_unreachable(bname: str, endpoint: str, exc: Exception) -> None:
 
 def resolve_backend(model_name: str) -> tuple[str, str, str]:
     """Zwraca (nazwa_backendu, base_url, docelowa_nazwa_modelu). Wyłączone backendy są pomijane."""
+    if not isinstance(model_name, str) or not model_name:
+        raise HTTPException(status_code=400, detail="Brak lub nieprawidłowa nazwa modelu")
     backends = active_backends()
     for bname, bcfg in backends.items():
         prefix = _backend_prefix(bname, bcfg)
@@ -540,6 +542,8 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
         args = json.loads(args_str or "{}")
     except json.JSONDecodeError:
         return "Error: invalid JSON arguments"
+    if not isinstance(args, dict):
+        return "Error: tool arguments must be a JSON object"
 
     if name == "srv_ddg_search":
         query = args.get("query", "")
@@ -582,11 +586,15 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
 
 
 async def _json_body(request: Request) -> dict:
-    """Ciało żądania jako dict; nieprawidłowy JSON → 400 zamiast nieobsłużonego tracebacku."""
+    """Ciało żądania jako dict; nieprawidłowy JSON lub inny typ → 400 zamiast
+    nieobsłużonego tracebacku (np. body `[]` wywalało `.get`)."""
     try:
-        return await request.json()
+        body = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Nieprawidłowe żądanie JSON: {exc}")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Treść żądania musi być obiektem JSON")
+    return body
 
 
 def _safe_json(resp: httpx.Response) -> dict:
@@ -619,6 +627,13 @@ def _as_list_of_dicts(value) -> list[dict]:
     if not isinstance(value, list):
         return []
     return [v for v in value if isinstance(v, dict)]
+
+
+def _tool_fn_name(tool) -> str | None:
+    """Nazwa funkcji narzędzia albo None, gdy wpis jest zepsuty
+    (np. `{"function": null}` — wcześniej wywalało `.get` na None)."""
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    return fn.get("name") if isinstance(fn, dict) and isinstance(fn.get("name"), str) else None
 
 
 class BlockedURLError(ValueError):
@@ -809,6 +824,8 @@ async def ollama_show(request: Request):
     """Obsługuje zapytania klientów Ollama o metadane wybranego modelu."""
     body = await _json_body(request)
     raw_model = body.get("name") or body.get("model") or ""
+    if not isinstance(raw_model, str) or not raw_model:
+        raise HTTPException(status_code=400, detail="Pole 'name'/'model' musi być niepustym stringiem")
     bname, _, target_model = resolve_backend(raw_model)
     bcfg = CFG["backends"].get(bname, {})
 
@@ -833,8 +850,8 @@ async def ollama_show(request: Request):
 async def ollama_web_search(request: Request):
     """Endpoint zgodny z ollama.com/api/web_search: POST {query, max_results} -> {results: [{title, url, content}]}."""
     body = await _json_body(request)
-    query = body.get("query") or ""
-    if not query:
+    query = body.get("query")
+    if not isinstance(query, str) or not query.strip():
         raise HTTPException(status_code=400, detail="Missing 'query' field")
     if not CFG.get("search", {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Search disabled in config")
@@ -860,8 +877,8 @@ async def ollama_web_search(request: Request):
 async def ollama_web_fetch(request: Request):
     """Endpoint zgodny z ollama.com/api/web_fetch: POST {url} -> {title, content, links}."""
     body = await _json_body(request)
-    url = body.get("url") or ""
-    if not url:
+    url = body.get("url")
+    if not isinstance(url, str) or not url.strip():
         raise HTTPException(status_code=400, detail="Missing 'url' field")
     if not CFG.get("fetch", {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Fetch disabled in config")
@@ -897,10 +914,10 @@ async def ollama_web_fetch(request: Request):
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await _json_body(request)
-    want_stream = body.get("stream", False)
-    raw_model = body.get("model", "")
-    if not raw_model:
-        raise HTTPException(status_code=400, detail="Missing 'model' field")
+    want_stream = bool(body.get("stream", False))
+    raw_model = body.get("model")
+    if not isinstance(raw_model, str) or not raw_model:
+        raise HTTPException(status_code=400, detail="Pole 'model' musi być niepustym stringiem")
 
     _, base_url, target_model = resolve_backend(raw_model)
     chat_url = f"{base_url}/chat/completions"
@@ -910,8 +927,8 @@ async def chat_completions(request: Request):
     # akceptują go natywnie (wartości zależą od szablonu chat, np. low/high/xhigh/off),
     # podobnie jak Ollama. Nie tłumaczymy na `think`.
 
-    client_tools = _as_list_of_dicts(body.get("tools"))
-    existing_names = {t.get("function", {}).get("name") for t in client_tools}
+    client_tools = [t for t in _as_list_of_dicts(body.get("tools")) if _tool_fn_name(t)]
+    existing_names = {_tool_fn_name(t) for t in client_tools}
     merged_tools = client_tools + [t for t in gateway_tools if t["function"]["name"] not in existing_names]
 
     messages = _as_list_of_dicts(body.get("messages"))
@@ -935,10 +952,11 @@ async def chat_completions(request: Request):
                 return JSONResponse(content=_safe_json(resp), status_code=resp.status_code)
 
             data = _safe_json(resp)
-            choices = data.get("choices") or [{}]
-            msg = choices[0].get("message", {})
-            tool_calls = msg.get("tool_calls") or []
-            srv_calls = [tc for tc in tool_calls if tc.get("function", {}).get("name") in gateway_tool_names]
+            choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+            msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+            msg = msg if isinstance(msg, dict) else {}
+            tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+            srv_calls = [tc for tc in tool_calls if _tool_fn_name(tc) in gateway_tool_names]
 
             if not srv_calls:
                 if want_stream:

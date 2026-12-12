@@ -41,6 +41,26 @@ except yaml.YAMLError as exc:
     log.error("Nieprawidłowy YAML w %s: %s", CONFIG_PATH, exc)
     raise SystemExit(1)
 
+if not isinstance(CFG, dict):
+    log.error("Config %s: główny element musi być mapą (słownikiem), jest %s",
+              CONFIG_PATH, type(CFG).__name__)
+    raise SystemExit(1)
+
+
+def _backend_prefix(bname: str, bcfg: dict) -> str:
+    """Prefix modeli backendu, zawsze z końcowym `/`.
+
+    Domyślnie (gdy w configu brak `prefix`) to **klucz backendu** — np. klucz
+    `llamacpp1` daje prefix `llamacpp1/`. `prefix` jest opcjonalny: podaj go tylko,
+    gdy chcesz inny niż klucz. Końcowy `/` można pominąć — dodamy go sami, więc
+    `prefix: "llamaL"` i `prefix: "llamaL/"` są równoważne.
+    """
+    prefix = bcfg.get("prefix")
+    if prefix is None or not str(prefix).strip():
+        prefix = bname
+    prefix = str(prefix).strip().rstrip("/")
+    return prefix + "/" if prefix else ""
+
 
 def _validate_config() -> list[str]:
     """Zbiera problemy z configem (brakujące/nieprawidłowe pola) zamiast pozwalać
@@ -67,26 +87,42 @@ def _validate_config() -> list[str]:
                 problems.append(f"backend '{bname}': 'enabled' musi być true/false")
             if bcfg.get("webui") and btype == "ollama":
                 log.warning("backend '%s': 'webui: true' jest ignorowane dla type=ollama (Ollama nie ma web UI)", bname)
-    if "server" not in CFG:
-        problems.append("sekcja 'server' jest wymagana (host/port)")
+        seen_prefix: dict[str, str] = {}
+        for bname, bcfg in CFG["backends"].items():
+            if not isinstance(bcfg, dict):
+                continue
+            prefix = _backend_prefix(bname, bcfg)
+            if prefix in seen_prefix:
+                problems.append(f"backendy '{seen_prefix[prefix]}' i '{bname}' mają ten sam prefiks '{prefix}'")
+            else:
+                seen_prefix[prefix] = bname
     server = CFG.get("server")
-    if server is not None and not isinstance(server, dict):
-        problems.append("sekcja 'server' musi być słownikiem")
-    elif isinstance(server, dict):
-        port = server.get("port")
-        if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
+    if not isinstance(server, dict):
+        # `server:` (null) dawał crash w parse_allowed_ips zamiast czytelnego błędu.
+        problems.append("sekcja 'server' jest wymagana i musi być słownikiem")
+        server = {}
+    port = server.get("port")
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int):
             problems.append("server.port musi być liczbą całkowitą")
-        rt = server.get("request_timeout")
-        if isinstance(rt, bool):
-            problems.append("server.request_timeout musi być liczbą (lub 0 = bez limitu)")
-        elif rt is not None and rt != 0 and not isinstance(rt, (int, float)):
-            problems.append("server.request_timeout musi być liczbą (lub 0 = bez limitu)")
-        mti = server.get("max_tool_iterations")
-        if mti is not None and (isinstance(mti, bool) or not isinstance(mti, int) or mti < 1):
-            problems.append("server.max_tool_iterations musi być liczbą całkowitą ≥ 1")
-        ai = server.get("allowed_ips")
-        if ai is not None and not isinstance(ai, (list, str)):
-            problems.append("server.allowed_ips musi być listą IP/CIDR")
+        elif not (1 <= port <= 65535):
+            problems.append("server.port musi być w zakresie 1–65535")
+    rt = server.get("request_timeout")
+    if rt is not None and (isinstance(rt, bool) or not isinstance(rt, (int, float)) or rt < 0):
+        problems.append("server.request_timeout musi być liczbą ≥ 0 (0 = bez limitu)")
+    gs = server.get("graceful_shutdown")
+    if gs is not None and (isinstance(gs, bool) or not isinstance(gs, (int, float)) or gs < 0):
+        problems.append("server.graceful_shutdown musi być liczbą ≥ 0")
+    mti = server.get("max_tool_iterations")
+    if mti is not None and (isinstance(mti, bool) or not isinstance(mti, int) or mti < 1):
+        problems.append("server.max_tool_iterations musi być liczbą całkowitą ≥ 1")
+    ai = server.get("allowed_ips")
+    if ai is not None and not isinstance(ai, (list, str)):
+        problems.append("server.allowed_ips musi być listą IP/CIDR")
+    for key in ("search", "fetch"):
+        sec = CFG.get(key)
+        if sec is not None and not isinstance(sec, dict):
+            problems.append(f"sekcja '{key}' musi być słownikiem")
     mcp = CFG.get("mcp_servers") or {}
     if not isinstance(mcp, dict):
         problems.append("'mcp_servers' musi być słownikiem")
@@ -96,7 +132,9 @@ def _validate_config() -> list[str]:
                 problems.append(f"mcp '{sname}': wpis musi być słownikiem")
                 continue
             transport = scfg.get("transport", "stdio")
-            if transport == "stdio" and not scfg.get("command"):
+            if transport not in ("stdio", "http"):
+                problems.append(f"mcp '{sname}': 'transport' musi być 'stdio' lub 'http' (jest: {transport!r})")
+            elif transport == "stdio" and not scfg.get("command"):
                 problems.append(f"mcp '{sname}': stdio wymaga 'command'")
             elif transport == "http" and not scfg.get("url"):
                 problems.append(f"mcp '{sname}': transport=http wymaga 'url'")
@@ -183,21 +221,6 @@ def _ip_allowed(client_ip: str) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         candidates.append(addr.ipv4_mapped)
     return any(c in net for c in candidates for net, _ in ALLOWED_IPS)
-
-
-def _backend_prefix(bname: str, bcfg: dict) -> str:
-    """Prefix modeli backendu, zawsze z końcowym `/`.
-
-    Domyślnie (gdy w configu brak `prefix`) to **klucz backendu** — np. klucz
-    `llamacpp1` daje prefix `llamacpp1/`. `prefix` jest opcjonalny: podaj go tylko,
-    gdy chcesz inny niż klucz. Końcowy `/` można pominąć — dodamy go sami, więc
-    `prefix: "llamaL"` i `prefix: "llamaL/"` są równoważne.
-    """
-    prefix = bcfg.get("prefix")
-    if prefix is None or not str(prefix).strip():
-        prefix = bname
-    prefix = str(prefix).strip().rstrip("/")
-    return prefix + "/" if prefix else ""
 
 
 def _server_root(base_url: str) -> str:
@@ -375,7 +398,7 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
 
 def build_builtin_tools() -> list[dict]:
     tools = []
-    if CFG.get("search", {}).get("enabled"):
+    if (CFG.get("search") or {}).get("enabled"):
         tools.append({
             "type": "function",
             "function": {
@@ -390,7 +413,7 @@ def build_builtin_tools() -> list[dict]:
                 },
             },
         })
-    if CFG.get("fetch", {}).get("enabled"):
+    if (CFG.get("fetch") or {}).get("enabled"):
         tools.append({
             "type": "function",
             "function": {
@@ -559,7 +582,7 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
 
     if name == "srv_ddg_search":
         query = args.get("query", "")
-        limit = CFG.get("search", {}).get("max_results", 5)
+        limit = (CFG.get("search") or {}).get("max_results", 5)
 
         def _ddg():
             with DDGS() as ddgs:
@@ -573,7 +596,7 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
 
     if name == "srv_web_fetch":
         url = args.get("url", "")
-        max_chars = CFG.get("fetch", {}).get("max_chars", 12000)
+        max_chars = (CFG.get("fetch") or {}).get("max_chars", 12000)
 
         def _fetch():
             downloaded = _fetch_public(url)
@@ -865,7 +888,7 @@ async def ollama_web_search(request: Request):
     query = body.get("query")
     if not isinstance(query, str) or not query.strip():
         raise HTTPException(status_code=400, detail="Missing 'query' field")
-    if not CFG.get("search", {}).get("enabled"):
+    if not (CFG.get("search") or {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Search disabled in config")
     limit = _safe_int(body.get("max_results"), default=5, lo=1, hi=10)
 
@@ -892,9 +915,9 @@ async def ollama_web_fetch(request: Request):
     url = body.get("url")
     if not isinstance(url, str) or not url.strip():
         raise HTTPException(status_code=400, detail="Missing 'url' field")
-    if not CFG.get("fetch", {}).get("enabled"):
+    if not (CFG.get("fetch") or {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Fetch disabled in config")
-    max_chars = CFG.get("fetch", {}).get("max_chars", 12000)
+    max_chars = (CFG.get("fetch") or {}).get("max_chars", 12000)
 
     def _fetch():
         downloaded = _fetch_public(url)

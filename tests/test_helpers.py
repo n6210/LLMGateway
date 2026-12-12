@@ -252,6 +252,39 @@ def test_validate_config_server_values_ok(wg, monkeypatch):
     assert wg._validate_config() == []
 
 
+@pytest.mark.parametrize("extra, needle", [
+    ({"server": {"port": 0}}, "server.port"),
+    ({"server": {"port": 99999}}, "server.port"),
+    ({"server": {"request_timeout": -5}}, "server.request_timeout"),
+    ({"server": {"graceful_shutdown": "soon"}}, "server.graceful_shutdown"),
+    ({"server": {"graceful_shutdown": -1}}, "server.graceful_shutdown"),
+    ({"server": None}, "server"),
+    ({"search": "tak"}, "'search'"),
+    ({"fetch": []}, "'fetch'"),
+    ({"mcp_servers": {"x": {"transport": "websocket"}}}, "transport"),
+])
+def test_validate_config_new_cases(wg, monkeypatch, extra, needle):
+    cfg = {"server": {}, "backends": {"a": {"base_url": "http://a/v1"}}}
+    cfg.update(extra)
+    monkeypatch.setattr(wg, "CFG", cfg)
+    assert any(needle in p for p in wg._validate_config())
+
+
+def test_validate_config_duplicate_prefix(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {
+        "a": {"base_url": "http://a/v1"},
+        "b": {"base_url": "http://b/v1", "prefix": "a"},
+    }})
+    assert any("ten sam prefiks" in p for p in wg._validate_config())
+
+
+def test_build_builtin_tools_null_sections(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {}, "search": None, "fetch": None,
+    })
+    assert wg.build_builtin_tools() == []
+
+
 def test_validate_config_webui_on_ollama_is_warning_not_error(wg, monkeypatch, caplog):
     monkeypatch.setattr(wg, "CFG", {
         "server": {},

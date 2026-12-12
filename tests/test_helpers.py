@@ -528,3 +528,147 @@ def test_web_fetch_bad_max_chars_config_no_500(wg, monkeypatch):
     with _client() as client:
         r = client.post("/api/web_fetch", json={"url": "https://example.com"})
     assert r.status_code == 200
+
+
+# --- Paczka C: SSRF, timeouty, modele, stream guard, ogon loopa ------------
+
+@pytest.mark.parametrize("ip", ["100.64.0.1", "100.100.20.30"])
+def test_is_blocked_ip_blocks_cgnat(wg, ip):
+    assert wg._is_blocked_ip(ipaddress.ip_address(ip)) is True
+
+
+def test_fetch_public_rejects_oversize(wg, monkeypatch):
+    import httpx as _httpx
+
+    real_client = wg.httpx.Client
+    monkeypatch.setattr(wg, "_validate_public_url", lambda url: None)
+    monkeypatch.setattr(
+        wg.httpx, "Client",
+        lambda *a, **k: real_client(transport=_httpx.MockTransport(
+            lambda req: _httpx.Response(200, content=b"x" * 6_000_000)),
+            headers=k.get("headers"), timeout=k.get("timeout")),
+    )
+    with pytest.raises(wg.BlockedURLError, match="rozmiaru"):
+        wg._fetch_public("https://example.com/big")
+
+
+def test_fetch_public_small_ok(wg, monkeypatch):
+    import httpx as _httpx
+
+    real_client = wg.httpx.Client
+    monkeypatch.setattr(wg, "_validate_public_url", lambda url: None)
+    monkeypatch.setattr(
+        wg.httpx, "Client",
+        lambda *a, **k: real_client(transport=_httpx.MockTransport(
+            lambda req: _httpx.Response(200, text="mała strona")),
+            headers=k.get("headers"), timeout=k.get("timeout")),
+    )
+    assert wg._fetch_public("https://example.com/") == "mała strona"
+
+
+def test_tool_timeout_helper_and_validation(wg, monkeypatch):
+    monkeypatch.setattr(wg, "CFG", {"server": {"tool_timeout": 5}})
+    assert wg._tool_timeout() == 5.0
+    monkeypatch.setattr(wg, "CFG", {"server": {"tool_timeout": 0},
+                                      "backends": {"a": {"base_url": "http://a/v1"}}})
+    assert any("tool_timeout" in p for p in wg._validate_config())
+
+
+def test_search_tool_timeout(wg, monkeypatch):
+    import asyncio
+    import time
+
+    class SlowDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5):
+            time.sleep(0.4)
+            return []
+
+    monkeypatch.setattr(wg, "DDGS", SlowDDGS)
+    monkeypatch.setattr(wg, "CFG", {"server": {"tool_timeout": 0.05}})
+    out = asyncio.run(wg.run_gateway_tool("srv_ddg_search", '{"query": "x"}'))
+    assert "timeout" in out
+
+
+def test_models_skips_bad_entry_keeps_rest(wg, monkeypatch):
+    import httpx as _httpx
+
+    _with_mock_httpx(wg, monkeypatch, lambda req: _httpx.Response(200, json={
+        "data": [{"id": "good1"}, {"nope": 1}, {"id": "good2", "created": "zła"}],
+    }))
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {"mock": {"base_url": "http://mock/v1"}},
+    })
+    with _client() as client:
+        ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
+        names = [m["name"] for m in client.get("/api/tags").json()["models"]]
+    assert ids == ["mock/good1", "mock/good2"]
+    assert names == ["mock/good1", "mock/good2"]
+
+
+def test_stream_without_gateway_tools_generates_once(wg, monkeypatch):
+    import httpx as _httpx
+
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return _httpx.Response(200, content=b"data: hi\n\n")
+
+    _with_mock_httpx(wg, monkeypatch, handler)
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {}, "backends": {"mock": {"base_url": "http://mock/v1"}},
+    })
+    with _client() as client:
+        monkeypatch.setattr(wg, "gateway_tools", [])
+        r = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": True,
+        })
+    assert r.status_code == 200
+    assert "text/event-stream" in (r.headers.get("content-type") or "")
+    assert calls["n"] == 1  # bez probe: tylko finalny stream
+
+
+def test_tool_loop_tail_is_502(wg, monkeypatch):
+    import httpx as _httpx
+
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return _httpx.Response(200, json={"choices": [{"message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "1", "type": "function",
+                            "function": {"name": "srv_fake", "arguments": "{}"}}]}}]})
+
+    class Sess:
+        async def call_tool(self, name, arguments=None):
+            class C:
+                text = "ok"
+
+            class R:
+                content = [C()]
+            return R()
+
+    _with_mock_httpx(wg, monkeypatch, handler)
+    monkeypatch.setattr(wg, "CFG", {
+        "server": {"max_tool_iterations": 2},
+        "backends": {"mock": {"base_url": "http://mock/v1"}},
+    })
+    with _client() as client:
+        monkeypatch.setattr(wg, "gateway_tools", [
+            {"type": "function", "function": {"name": "srv_fake", "parameters": {}}},
+        ])
+        monkeypatch.setattr(wg, "mcp_tool_map", {"srv_fake": ("s", "t")})
+        monkeypatch.setattr(wg, "mcp_sessions", {"s": Sess()})
+        r = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": True,
+        })
+    assert r.status_code == 502
+    assert r.json()["error"]["type"] == "tool_loop_exceeded"
+    assert calls["n"] == 2

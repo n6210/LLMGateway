@@ -91,6 +91,7 @@ server:
   host: "0.0.0.0"
   port: 4000
   max_tool_iterations: 6        # ile kroków tool loop na jedno żądanie
+  tool_timeout: 60              # [s] budżet na jedno narzędzie serwera (search/fetch/MCP)
   request_timeout: 1800         # [s] limit bezczynności backendu przy generowaniu
                                 # (0/null = bez limitu; duże modele liczą pierwszy token długo)
   allowed_ips:                  # allowlista: "IP # komentarz"

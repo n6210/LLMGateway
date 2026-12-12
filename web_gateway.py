@@ -142,6 +142,9 @@ def _validate_config() -> list[str]:
     gs = server.get("graceful_shutdown")
     if gs is not None and (isinstance(gs, bool) or not isinstance(gs, (int, float)) or gs < 0):
         problems.append("server.graceful_shutdown musi być liczbą ≥ 0")
+    tt = server.get("tool_timeout")
+    if tt is not None and (isinstance(tt, bool) or not isinstance(tt, (int, float)) or tt <= 0):
+        problems.append("server.tool_timeout musi być liczbą > 0 (sekundy)")
     mti = server.get("max_tool_iterations")
     if mti is not None and (isinstance(mti, bool) or not isinstance(mti, int) or mti < 1):
         problems.append("server.max_tool_iterations musi być liczbą całkowitą ≥ 1")
@@ -344,7 +347,7 @@ async def _proxy_to_backend(backend_name: str, subpath: str, request: Request):
 
     # read=None: web UI llama.cpp trzyma długie połączenia SSE (/models/sse); przy
     # 300 s read-timeout bezczynny strumień rzucał httpx.ReadTimeout (ślad w logu).
-    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, read=None))
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0))
     try:
         upstream = client.build_request(request.method, target, headers=fwd_headers, content=body if body else None)
         resp = await client.send(upstream, stream=True)
@@ -628,6 +631,16 @@ async def webui_prefix(request: Request, rest: str):
     return await _proxy_to_backend(backend_name, subpath, request)
 
 
+def _tool_timeout() -> float:
+    """Budżet sekund na jedno narzędzie serwera (DDG/fetch/MCP); domyślnie 60."""
+    raw = (CFG.get("server") or {}).get("tool_timeout", 60)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 60.0
+    return val if val > 0 else 60.0
+
+
 async def run_gateway_tool(name: str, args_str) -> str:
     # Część backendów zwraca `arguments` jako gotowy obiekt, nie string JSON —
     # `json.loads(dict)` rzucał TypeError (nieobsłużony → HTTP 500).
@@ -650,8 +663,10 @@ async def run_gateway_tool(name: str, args_str) -> str:
                 return list(ddgs.text(query, max_results=limit))
 
         try:
-            results = await asyncio.to_thread(_ddg)
+            results = await asyncio.wait_for(asyncio.to_thread(_ddg), timeout=_tool_timeout())
             return json.dumps(results, ensure_ascii=False) if results else "No results found."
+        except TimeoutError:
+            return f"Search timeout after {_tool_timeout():g}s"
         except Exception as exc:
             return f"Search error: {exc}"
 
@@ -664,17 +679,23 @@ async def run_gateway_tool(name: str, args_str) -> str:
             return trafilatura.extract(downloaded, output_format="markdown") if downloaded else None
 
         try:
-            text = await asyncio.to_thread(_fetch)
+            text = await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=_tool_timeout())
             return text[:max_chars] if text else f"Failed to fetch content from {url}"
+        except TimeoutError:
+            return f"Fetch timeout after {_tool_timeout():g}s"
         except Exception as exc:
             return f"Fetch error: {exc}"
 
     if name in mcp_tool_map:
         srv_name, orig_name = mcp_tool_map[name]
         try:
-            res = await mcp_sessions[srv_name].call_tool(orig_name, arguments=args)
+            res = await asyncio.wait_for(
+                mcp_sessions[srv_name].call_tool(orig_name, arguments=args),
+                timeout=_tool_timeout())
             parts = [c.text for c in res.content if hasattr(c, "text")]
             return "\n".join(parts) if parts else "Empty MCP tool response."
+        except TimeoutError:
+            return f"MCP tool '{orig_name}' timeout after {_tool_timeout():g}s"
         except Exception as exc:
             return f"MCP tool '{orig_name}' error: {exc}"
 
@@ -745,8 +766,9 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     do IPv4, żeby `::ffff:127.0.0.1` też był rozpoznany jako loopback."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    return (ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    # `not is_global` obejmuje też CGNAT 100.64/10 (zakres Tailscale), którego
+    # `is_private` w Pythonie 3.12 NIE oznacza, oraz wszystkie prywatne/lokalne.
+    return not ip.is_global
 
 
 def _validate_public_url(url: str) -> None:
@@ -768,6 +790,9 @@ def _validate_public_url(url: str) -> None:
             raise BlockedURLError(f"'{host}' ({ip}) to sieć prywatna/lokalna — zablokowane")
 
 
+_FETCH_MAX_BYTES = 5_000_000
+
+
 def _fetch_public(url: str) -> str | None:
     """Pobiera URL z walidacją SSRF na KAŻDYM kroku przekierowań (bez podążania
     `follow_redirects`, bo publiczny URL mógłby przekierować do 127.0.0.1)."""
@@ -779,15 +804,22 @@ def _fetch_public(url: str) -> str | None:
         current = url
         for _ in range(6):
             _validate_public_url(current)
-            resp = client.get(current)
-            if resp.is_redirect:
-                location = resp.headers.get("location")
-                if not location:
-                    break
-                current = str(resp.url.join(location))
-                continue
-            resp.raise_for_status()
-            return resp.text
+            with client.stream("GET", current) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location")
+                    if not location:
+                        break
+                    current = str(resp.url.join(location))
+                    continue
+                resp.raise_for_status()
+                if int(resp.headers.get("content-length") or 0) > _FETCH_MAX_BYTES:
+                    raise BlockedURLError("strona przekracza limit rozmiaru (5 MB)")
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _FETCH_MAX_BYTES:
+                        raise BlockedURLError("strona przekracza limit rozmiaru (5 MB)")
+                return bytes(buf).decode(resp.encoding or "utf-8", "replace")
     raise BlockedURLError("zbyt wiele przekierowań")
 
 
@@ -874,49 +906,75 @@ async def version():
 @app.get("/v1/models")
 async def openai_models():
     """Zwraca połączoną listę modeli z llama.cpp (:9931) i Ollama (:11434) w formacie OpenAI."""
-    combined = []
+    async def fetch_backend(client, bname, bcfg):
+        prefix = _backend_prefix(bname, bcfg)
+        out = []
+        try:
+            r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
+            payload = r.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            for m in data or []:
+                if not (isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]):
+                    continue  # jeden zły wpis nie ucina reszty listy backendu
+                out.append({**m, "id": f"{prefix}{m['id']}", "owned_by": bname})
+        except Exception as exc:
+            _warn_unreachable(bname, "/v1/models", exc)
+        return out
+
     async with httpx.AsyncClient(timeout=5.0) as client:
-        for bname, bcfg in active_backends().items():
-            prefix = _backend_prefix(bname, bcfg)
-            try:
-                r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
-                for m in r.json().get("data", []):
-                    combined.append({**m, "id": f"{prefix}{m['id']}", "owned_by": bname})
-            except Exception as exc:
-                _warn_unreachable(bname, "/v1/models", exc)
-    return JSONResponse(content={"object": "list", "data": combined})
+        parts = await asyncio.gather(*(fetch_backend(client, n, c)
+                                       for n, c in active_backends().items()))
+    return JSONResponse(content={"object": "list", "data": [m for part in parts for m in part]})
 
 
 @app.get("/api/tags")
 async def ollama_tags():
     """Zwraca połączoną listę modeli ze wszystkich backendów w natywnym formacie Ollamy (/api/tags)."""
-    models_out = []
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        for bname, bcfg in active_backends().items():
-            prefix = _backend_prefix(bname, bcfg)
-            try:
-                if bcfg.get("type") == "ollama":
-                    r = await client.get(f"{_backend_native(bcfg)}/api/tags")
-                    for m in r.json().get("models", []):
-                        prefixed = f"{prefix}{m['name']}"
-                        models_out.append({**m, "name": prefixed, "model": prefixed})
-                else:
-                    r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
-                    for m in r.json().get("data", []):
-                        prefixed = f"{prefix}{m['id']}"
-                        created = m.get("created") or 0
-                        models_out.append({
-                            "name": prefixed,
-                            "model": prefixed,
-                            "modified_at": datetime.fromtimestamp(created, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-                            "size": m.get("parameters_size") or 0,
-                            "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
-                            "details": gguf_details(prefixed),
-                        })
-            except Exception as exc:
-                _warn_unreachable(bname, "/api/tags", exc)
+    async def fetch_backend(client, bname, bcfg):
+        prefix = _backend_prefix(bname, bcfg)
+        out = []
+        try:
+            if bcfg.get("type") == "ollama":
+                r = await client.get(f"{_backend_native(bcfg)}/api/tags")
+                payload = r.json()
+                models = payload.get("models") if isinstance(payload, dict) else None
+                for m in models or []:
+                    if not (isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]):
+                        continue
+                    prefixed = f"{prefix}{m['name']}"
+                    out.append({**m, "name": prefixed, "model": prefixed})
+            else:
+                r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
+                payload = r.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                for m in data or []:
+                    if not (isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]):
+                        continue
+                    prefixed = f"{prefix}{m['id']}"
+                    try:
+                        created = float(m.get("created") or 0)
+                    except (TypeError, ValueError):
+                        created = 0.0
+                    try:
+                        modified = datetime.fromtimestamp(created, tz=timezone.utc)
+                    except (OverflowError, OSError, ValueError):
+                        modified = datetime.fromtimestamp(0, tz=timezone.utc)
+                    out.append({
+                        "name": prefixed,
+                        "model": prefixed,
+                        "modified_at": modified.isoformat().replace("+00:00", "Z"),
+                        "size": m.get("parameters_size") or 0,
+                        "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
+                        "details": gguf_details(prefixed),
+                    })
+        except Exception as exc:
+            _warn_unreachable(bname, "/api/tags", exc)
+        return out
 
-    return JSONResponse(content={"models": models_out})
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        parts = await asyncio.gather(*(fetch_backend(client, n, c)
+                                       for n, c in active_backends().items()))
+    return JSONResponse(content={"models": [m for part in parts for m in part]})
 
 
 @app.post("/api/show")
@@ -962,7 +1020,9 @@ async def ollama_web_search(request: Request):
             return list(ddgs.text(query, max_results=limit))
 
     try:
-        raw = await asyncio.to_thread(_ddg)
+        raw = await asyncio.wait_for(asyncio.to_thread(_ddg), timeout=_tool_timeout())
+    except TimeoutError:
+        raise HTTPException(status_code=502, detail=f"Search timeout after {_tool_timeout():g}s")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Search error: {exc}")
 
@@ -1034,6 +1094,13 @@ async def chat_completions(request: Request):
     messages = _as_list_of_dicts(body.get("messages"))
     gateway_tool_names = {t["function"]["name"] for t in gateway_tools}
 
+    # Brak narzędzi serwera = nie ma czego przechwytywać w pętli; strumieniuj
+    # od razu (wcześniej: pełna generacja probe + druga generacja finalna).
+    if want_stream and not gateway_tools:
+        final_payload = {**body, "model": target_model, "messages": messages,
+                         "tools": merged_tools, "stream": True}
+        return await open_stream_response(chat_url, final_payload)
+
     async with httpx.AsyncClient() as client:
         data = {}
         for step in range(max_iter):
@@ -1085,7 +1152,10 @@ async def chat_completions(request: Request):
                     "content": result,
                 })
 
-        return JSONResponse(content=data)
+        return JSONResponse(status_code=502, content={"error": {
+            "code": 502, "type": "tool_loop_exceeded",
+            "message": f"Model przekroczył limit {max_iter} kroków narzędzi bez finalnej odpowiedzi.",
+        }})
 
 
 import uvicorn

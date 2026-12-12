@@ -5,6 +5,7 @@ server:
   host: "0.0.0.0"
   port: 4000
   max_tool_iterations: 6
+  tool_timeout: 60        # [s] budżet na jedno narzędzie serwera (search/fetch/MCP)
   graceful_shutdown: 10     # [s] ile uvicorn czeka na zamknięcie połączeń przy resecie
                             # (web UI trzyma SSE; bez tego restart może "wisać w nieskończoność")
   request_timeout: 1800     # [s] limit bezczynności backendu przy generowaniu (read-timeout).

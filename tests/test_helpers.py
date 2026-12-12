@@ -395,3 +395,39 @@ def test_broken_tool_entry_does_not_500(wg):
         })
     assert r.status_code != 500
 
+
+# --- _resolve_config_path: config niezależny od cwd -------------------------
+
+def test_resolve_config_path_env_wins(wg, monkeypatch, tmp_path):
+    target = tmp_path / "custom.yaml"
+    monkeypatch.setenv("GATEWAY_CONFIG", str(target))
+    assert wg._resolve_config_path() == target
+
+
+def test_resolve_config_path_prefers_script_dir(wg, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    script_dir = tmp_path / "app"
+    script_dir.mkdir()
+    (script_dir / "config.yaml").write_text("server: {}\n")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.delenv("GATEWAY_CONFIG", raising=False)
+    monkeypatch.setattr(wg, "__file__", str(script_dir / "web_gateway.py"))
+    monkeypatch.setattr(wg.sys, "argv", [str(script_dir / "web_gateway.py")])
+    monkeypatch.chdir(cwd)
+    assert Path(wg._resolve_config_path()).resolve() == (script_dir / "config.yaml").resolve()
+
+
+def test_resolve_config_path_pyz_uses_argv_dir(wg, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    pyz = tmp_path / "web_gateway.pyz"
+    pyz.write_bytes(b"")
+    (tmp_path / "config.yaml").write_text("server: {}\n")
+    monkeypatch.delenv("GATEWAY_CONFIG", raising=False)
+    # W zipappie __file__ wskazuje wnętrze archiwum, a argv[0] sam plik .pyz.
+    monkeypatch.setattr(wg, "__file__", str(pyz / "web_gateway.py"))
+    monkeypatch.setattr(wg.sys, "argv", [str(pyz)])
+    assert Path(wg._resolve_config_path()).resolve() == (tmp_path / "config.yaml").resolve()
+

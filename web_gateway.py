@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import uuid
 from datetime import datetime, timezone
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -30,7 +31,30 @@ log = logging.getLogger("web_gateway")
 
 __version__ = "1.3.1"
 
-CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
+def _resolve_config_path() -> Path:
+    """Ścieżka configu: jawny `GATEWAY_CONFIG`, inaczej `config.yaml` obok
+    skryptu/pliku `.pyz`, a dopiero na końcu w bieżącym katalogu.
+
+    Wcześniej względne `config.yaml` uzależniało start od cwd — z innego katalogu
+    brama nie widziała configu leżącego obok skryptu (mimo opisu w README).
+    """
+    env = os.environ.get("GATEWAY_CONFIG")
+    if env:
+        return Path(env)
+    candidates: list[Path] = []
+    module_file = globals().get("__file__")
+    if module_file:
+        candidates.append(Path(module_file).resolve().parent)
+    if sys.argv and sys.argv[0]:
+        candidates.append(Path(sys.argv[0]).resolve().parent)
+    candidates.append(Path.cwd())
+    for directory in candidates:
+        if (directory / "config.yaml").is_file():
+            return directory / "config.yaml"
+    return candidates[0] / "config.yaml"
+
+
+CONFIG_PATH = _resolve_config_path()
 
 try:
     CFG = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}

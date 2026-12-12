@@ -150,8 +150,9 @@ mcp_servers:
   Akceptowane są pojedyncze IP i sieci CIDR. Żądanie z IP spoza listy
   dostaje `403`. **Pusta lista lub brak sekcji = dostęp dla wszystkich**
   (docker/serwer publiczny: ustaw host `0.0.0.0` i uzupełnij listę).
-- Ścieżka konfigu: `config.yaml` obok skryptu, nadpisywana jest zmienną
-  środowiskową `GATEWAY_CONFIG=/sciezka/config.yaml`.
+- Ścieżka konfiguracji: `config.yaml` obok skryptu (lub pliku `.pyz`) —
+  **niezależnie od bieżącego katalogu**; nadpisywana zmienną środowiskową
+  `GATEWAY_CONFIG=/sciezka/config.yaml` (ma pierwszeństwo).
 
 ## Instalacja i uruchomienie
 

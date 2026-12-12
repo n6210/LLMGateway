@@ -421,6 +421,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# Ścieżki obsługiwane przez samą bramkę — nigdy nie proxy'owane po Refererze web UI.
+_GATEWAY_OWN_PATHS = frozenset({
+    "/version", "/v1/models", "/v1/chat/completions",
+    "/api/tags", "/api/show", "/api/web_search", "/api/web_fetch",
+})
+
 
 @app.middleware("http")
 async def ip_allowlist_middleware(request: Request, call_next):
@@ -453,7 +459,11 @@ async def webui_referer_middleware(request: Request, call_next):
         )
     backend = _webui_backend_from_referer(request.headers.get("referer", ""))
     if backend and not request.url.path.startswith("/ui/"):
-        return await _proxy_to_backend(backend, request.url.path.lstrip("/"), request)
+        path = request.url.path
+        # Ścieżki własne bramki zawsze obsługuje bramka — bez tego otwarty web UI
+        # (Referer: /ui/<backend>/) przechwytywałby np. /api/tags i /version.
+        if path not in _GATEWAY_OWN_PATHS:
+            return await _proxy_to_backend(backend, path.lstrip("/"), request)
     return await call_next(request)
 
 

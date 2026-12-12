@@ -7,6 +7,8 @@ server:
   max_tool_iterations: 6
   graceful_shutdown: 10     # [s] ile uvicorn czeka na zamknięcie połączeń przy resecie
                             # (web UI trzyma SSE; bez tego restart może "wisać w nieskończoność")
+  request_timeout: 1800     # [s] limit bezczynności backendu przy generowaniu (read-timeout).
+                            # 0/null = bez limitu. Za mała wartość → httpx.ReadTimeout na dużych modelach.
   # Allowlista dostępu: format "IP # komentarz" (komentarz = nazwa komputera/użytkownika).
   # Pusta lista lub brak sekcji = dostęp dla wszystkich. Obsługuje pojedyncze IP i CIDR.
   allowed_ips:

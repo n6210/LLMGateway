@@ -412,11 +412,29 @@ async def run_gateway_tool(name: str, args_str: str) -> str:
     return "Unknown tool"
 
 
+def _gen_timeout() -> httpx.Timeout:
+    """Timeout dla żądań generowania (LLM).
+
+    `server.request_timeout` (sekundy, domyślnie 1800) to limit *bezczynności*
+    odczytu — duże modele mogą liczyć pierwszy token minutami, więc sztywne
+    300 s kończyło się `httpx.ReadTimeout`. Wartość `0`/`null` = bez limitu
+    odczytu (tylko connect/write/pool mają limity).
+    """
+    raw = CFG["server"].get("request_timeout", 1800)
+    read = None if raw in (None, 0) else float(raw)
+    return httpx.Timeout(read, connect=30.0, write=60.0, pool=60.0)
+
+
 async def stream_upstream(url: str, payload: dict):
     async with httpx.AsyncClient() as client:
-        async with client.stream("POST", url, json=payload, timeout=300.0) as resp:
-            async for chunk in resp.aiter_bytes():
-                yield chunk
+        try:
+            async with client.stream("POST", url, json=payload, timeout=_gen_timeout()) as resp:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+        except httpx.HTTPError as exc:
+            # Klient już dostał nagłówki 200 — nie da się zmienić statusu; kończymy
+            # strumień z czytelnym logiem zamiast nieobsłużonego tracebacku ASGI.
+            log.warning("stream do backendu przerwany: %s: %s", type(exc).__name__, exc)
 
 
 @app.get("/version")
@@ -592,7 +610,21 @@ async def chat_completions(request: Request):
                 "tools": merged_tools,
                 "stream": False,
             }
-            resp = await client.post(chat_url, json=probe, timeout=300.0)
+            try:
+                resp = await client.post(chat_url, json=probe, timeout=_gen_timeout())
+            except httpx.TimeoutException as exc:
+                log.warning("backend '%s' nie odpowiedział w czasie: %s", base_url, exc)
+                return JSONResponse(status_code=504, content={"error": {
+                    "code": 504, "type": "timeout",
+                    "message": f"Backend '{base_url}' nie odpowiedział w czasie ({type(exc).__name__}). "
+                               f"Zwiększ server.request_timeout w configu.",
+                }})
+            except httpx.HTTPError as exc:
+                log.warning("błąd połączenia z backendem '%s': %s", base_url, exc)
+                return JSONResponse(status_code=502, content={"error": {
+                    "code": 502, "type": "upstream_error",
+                    "message": f"Backend '{base_url}' niedostępny: {type(exc).__name__}: {exc}",
+                }})
             if resp.status_code >= 400:
                 return JSONResponse(content=resp.json(), status_code=resp.status_code)
 

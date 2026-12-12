@@ -85,6 +85,8 @@ server:
   host: "0.0.0.0"
   port: 4000
   max_tool_iterations: 6        # ile kroków tool loop na jedno żądanie
+  request_timeout: 1800         # [s] limit bezczynności backendu przy generowaniu
+                                # (0/null = bez limitu; duże modele liczą pierwszy token długo)
   allowed_ips:                  # allowlista: "IP # komentarz"
     - "127.0.0.1 # lokalny opencode"
     # - "192.168.1.15 # laptop"

@@ -617,16 +617,46 @@ def _gen_timeout() -> httpx.Timeout:
     return httpx.Timeout(read, connect=30.0, write=60.0, pool=60.0)
 
 
-async def stream_upstream(url: str, payload: dict):
-    async with httpx.AsyncClient() as client:
+async def open_stream_response(url: str, payload: dict):
+    """Otwiera streamujący request do backendu i zwraca odpowiedź z WŁAŚCIWYM
+    statusem: 4xx/5xx backendu → `JSONResponse` z tym kodem (a nie 200 + JSON
+    w SSE), 200 → `StreamingResponse` SSE. Klient/`resp` zamykane w `finally`.
+
+    `StreamingResponse` ustawia status z góry; bez tego sprawdzenia błąd backendu
+    na finalnym streamującym żądaniu wyglądałby dla klienta jak sukces (HTTP 200).
+    """
+    client = httpx.AsyncClient()
+    try:
+        req = client.build_request("POST", url, json=payload, timeout=_gen_timeout())
+        resp = await client.send(req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return _upstream_error(exc, url)
+
+    if resp.status_code >= 400:
+        body = await resp.aread()
+        await resp.aclose()
+        await client.aclose()
         try:
-            async with client.stream("POST", url, json=payload, timeout=_gen_timeout()) as resp:
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
+            content = json.loads(body)
+        except Exception:
+            content = {"error": {"code": resp.status_code,
+                                 "message": body[:500].decode("utf-8", "replace")}}
+        return JSONResponse(content=content, status_code=resp.status_code)
+
+    async def gen():
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
         except httpx.HTTPError as exc:
-            # Klient już dostał nagłówki 200 — nie da się zmienić statusu; kończymy
+            # Klient dostał już nagłówki 200 — nie da się zmienić statusu; kończymy
             # strumień z czytelnym logiem zamiast nieobsłużonego tracebacku ASGI.
             log.warning("stream do backendu przerwany: %s: %s", type(exc).__name__, exc)
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.get("/version")
@@ -837,10 +867,7 @@ async def chat_completions(request: Request):
                         "tools": merged_tools,
                         "stream": True,
                     }
-                    return StreamingResponse(
-                        stream_upstream(chat_url, final_payload),
-                        media_type="text/event-stream",
-                    )
+                    return await open_stream_response(chat_url, final_payload)
                 return JSONResponse(content=data)
 
             messages.append(msg)

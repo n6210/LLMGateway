@@ -187,3 +187,38 @@ def test_no_prefix_warning_is_throttled_per_model(wg, monkeypatch, caplog):
     msgs = [r.message for r in caplog.records if "nie ma prefiksu" in r.message]
     assert len(msgs) == 2  # 1 dla każdego modelu, nie 3+1
 
+
+# --- open_stream_response: status 4xx nie ginie za HTTP 200 ----------------
+
+def _with_mock_httpx(wg, monkeypatch, handler):
+    import httpx as _httpx
+
+    transport = _httpx.MockTransport(handler)
+    real_client = wg.httpx.AsyncClient
+    monkeypatch.setattr(
+        wg.httpx, "AsyncClient", lambda *a, **k: real_client(transport=transport)
+    )
+
+
+def test_open_stream_4xx_returns_real_status(wg, monkeypatch):
+    import asyncio
+
+    import httpx as _httpx
+
+    _with_mock_httpx(wg, monkeypatch, lambda req: _httpx.Response(
+        400, json={"error": {"message": "bad request"}}))
+    resp = asyncio.run(wg.open_stream_response("http://x/v1/chat/completions", {}))
+    assert resp.status_code == 400
+
+
+def test_open_stream_200_is_sse(wg, monkeypatch):
+    import asyncio
+
+    import httpx as _httpx
+
+    _with_mock_httpx(wg, monkeypatch, lambda req: _httpx.Response(
+        200, content=b"data: hi\n\n"))
+    resp = asyncio.run(wg.open_stream_response("http://x/v1/chat/completions", {}))
+    assert resp.status_code == 200
+    assert resp.media_type == "text/event-stream"
+

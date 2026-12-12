@@ -28,7 +28,7 @@ from mcp.client.streamable_http import streamable_http_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 CONFIG_PATH = Path(os.environ.get("GATEWAY_CONFIG", "config.yaml"))
 

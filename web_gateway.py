@@ -556,6 +556,14 @@ def _safe_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(n, hi))
 
 
+def _as_list_of_dicts(value) -> list[dict]:
+    """Pole żądania jako lista słowników; cokolwiek innego (str/None/liczby)
+    traktujemy jako puste — zamiast iterować po znakach stringa i wybuchać 500."""
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, dict)]
+
+
 def _upstream_error(exc: Exception, base_url: str) -> JSONResponse:
     """Błąd połączenia/z timeoutem backendu → czytelna odpowiedź (504/502)
     zamiast nieobsłużonego tracebacku ASGI."""
@@ -756,11 +764,11 @@ async def chat_completions(request: Request):
     # akceptują go natywnie (wartości zależą od szablonu chat, np. low/high/xhigh/off),
     # podobnie jak Ollama. Nie tłumaczymy na `think`.
 
-    client_tools = body.get("tools") or []
+    client_tools = _as_list_of_dicts(body.get("tools"))
     existing_names = {t.get("function", {}).get("name") for t in client_tools}
     merged_tools = client_tools + [t for t in gateway_tools if t["function"]["name"] not in existing_names]
 
-    messages = list(body.get("messages", []))
+    messages = _as_list_of_dicts(body.get("messages"))
     gateway_tool_names = {t["function"]["name"] for t in gateway_tools}
 
     async with httpx.AsyncClient() as client:

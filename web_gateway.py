@@ -981,13 +981,19 @@ def _chat_index(item: dict, fallback: int) -> int:
 
 def _chat_tool_routing(
     tool_calls_by_choice: dict[int, dict[int, dict]], gateway_names: set[str], client_names: set[str],
+    *, truncated_choices: set[int],
 ) -> tuple[tuple[int, list[dict]] | None, dict[int, dict[int, int]]]:
     """Wybiera krok bramki albo indeksy wywołań widocznych dla klienta."""
     gateway_step = None
     has_client_calls = False
     client_indices: dict[int, dict[int, int]] = {}
+    truncated_indices: dict[int, dict[int, int]] = {}
     gateway_only_choices: list[int] = []
     for choice_index, calls in sorted(tool_calls_by_choice.items()):
+        if choice_index in truncated_choices:
+            if calls:
+                truncated_indices[choice_index] = {}
+            continue
         owned = []
         visible = {}
         for index, call in sorted(calls.items()):
@@ -1011,10 +1017,10 @@ def _chat_tool_routing(
                 "model zwrócił też wywołania klienta w innych alternatywach",
                 gateway_only_choices,
             )
-        return None, client_indices
+        return None, client_indices | truncated_indices
     if gateway_step is None and client_indices:
         raise ValueError("backend zwrócił wyłącznie nieznane wywołania narzędzi")
-    return gateway_step, {}
+    return gateway_step, truncated_indices
 
 
 class _StreamedChatMessage:
@@ -1023,7 +1029,7 @@ class _StreamedChatMessage:
     def __init__(self):
         self.text: dict[str, list[str]] = {}
         self.calls: dict[int, dict] = {}
-        self.finished = False
+        self.finish_reason: str | None = None
 
     def add_delta(self, delta: dict) -> None:
         for field in ("content", "reasoning", "reasoning_content"):
@@ -1195,14 +1201,16 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
                         delta = choice.get("delta")
                         if isinstance(delta, dict):
                             message.add_delta(delta)
-                        if isinstance(choice.get("finish_reason"), str):
-                            message.finished = True
-                if not done and (not choices or not all(message.finished for message in choices.values())):
+                        reason = choice.get("finish_reason")
+                        if isinstance(reason, str):
+                            message.finish_reason = reason
+                if not done and (not choices or any(message.finish_reason is None for message in choices.values())):
                     raise ValueError("niekompletny strumień SSE")
             finally:
                 _active_streams.discard(active_stream)
         gateway_step, client_indices = _chat_tool_routing(
-            {index: choice.calls for index, choice in choices.items()}, gateway_names, client_names
+            {index: choice.calls for index, choice in choices.items()}, gateway_names, client_names,
+            truncated_choices={index for index, choice in choices.items() if choice.finish_reason == "length"},
         )
         if gateway_step is not None:
             choice_index, calls = gateway_step
@@ -1448,7 +1456,10 @@ async def _json_chat_step(client, url: str, payload: dict, gateway_names: set[st
     calls = {index: dict(enumerate(_as_list_of_dicts(message.get("tool_calls"))))
              for index, message in messages.items()}
     try:
-        gateway_step, client_indices = _chat_tool_routing(calls, gateway_names, client_names)
+        gateway_step, client_indices = _chat_tool_routing(
+            calls, gateway_names, client_names,
+            truncated_choices={index for index, choice in choices.items() if choice.get("finish_reason") == "length"},
+        )
     except ValueError as exc:
         return _upstream_error(exc, url)
     if gateway_step is not None:

@@ -1045,6 +1045,54 @@ def test_chat_stream_preserves_http_status_when_error_body_is_interrupted(
     assert transport.close_calls == 1
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tool_name", ["srv_ddg_", "srv_ddg_search", "local_tool"])
+def test_chat_preserves_length_finish_with_truncated_tool_call(
+    wg, monkeypatch, search_chat, stream, tool_name,
+):
+    import httpx
+
+    tool_call = {"id": "truncated", "type": "function",
+                 "function": {"name": tool_name, "arguments": '{"query":'}}
+    message = {"role": "assistant", "content": "Część odpowiedzi"}
+    request_count = 0
+
+    def handler(req):
+        nonlocal request_count
+        request_count += 1
+        if stream:
+            wire = _chat_sse(
+                _chat_event({**message, "tool_calls": [{**tool_call, "index": 0}]}),
+                _chat_event({}, "length"),
+            )
+            return httpx.Response(200, text=wire)
+        return httpx.Response(200, json={"choices": [{
+            "index": 0, "message": {**message, "tool_calls": [tool_call]}, "finish_reason": "length",
+        }]})
+
+    async def unexpected_tool(*args):
+        pytest.fail("Wywołanie ucięte przez limit tokenów nie może zostać wykonane")
+
+    _with_mock_httpx(wg, monkeypatch, handler)
+    monkeypatch.setattr(wg, "run_gateway_tool", unexpected_tool)
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": stream,
+            "tools": [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}],
+        })
+
+    assert response.status_code == 200
+    assert request_count == 1
+    if stream:
+        assert response.text.endswith("data: [DONE]\n\n")
+        first, last = [json.loads(line[6:])["choices"][0] for line in response.text.splitlines()
+                       if line.startswith("data: {")]
+        assert first["delta"] == message
+        assert last["finish_reason"] == "length"
+    else:
+        assert response.json()["choices"] == [{"index": 0, "message": message, "finish_reason": "length"}]
+
+
 def test_incomplete_stream_does_not_run_tools(wg, monkeypatch, search_chat):
     import httpx
 

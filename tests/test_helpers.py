@@ -1072,14 +1072,19 @@ def test_chat_stream_preserves_http_status_when_error_body_is_interrupted(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("tool_name", ["srv_ddg_", "srv_ddg_search", "local_tool"])
-def test_chat_preserves_length_finish_with_truncated_tool_call(
-    wg, monkeypatch, search_chat, stream, tool_name,
+@pytest.mark.parametrize(("tool_name", "arguments"), [
+    pytest.param("srv_ddg_", '{"query":', id="partial-gateway-name"),
+    pytest.param("srv_ddg_search", '{"query":', id="partial-gateway-arguments"),
+    pytest.param("local_tool", '{"query":', id="partial-client-arguments"),
+    pytest.param("local_tool", '{"key":"python"}', id="complete-client-call"),
+])
+def test_chat_preserves_length_finish_and_drops_tool_calls(
+    wg, monkeypatch, search_chat, stream, tool_name, arguments,
 ):
     import httpx
 
-    tool_call = {"id": "truncated", "type": "function",
-                 "function": {"name": tool_name, "arguments": '{"query":'}}
+    tool_call = {"id": "length-call", "type": "function",
+                 "function": {"name": tool_name, "arguments": arguments}}
     message = {"role": "assistant", "content": "Część odpowiedzi"}
     request_count = 0
 
@@ -1097,7 +1102,7 @@ def test_chat_preserves_length_finish_with_truncated_tool_call(
         }]})
 
     async def unexpected_tool(*args):
-        pytest.fail("Wywołanie ucięte przez limit tokenów nie może zostać wykonane")
+        pytest.fail("Wywołanie z alternatywy zakończonej przez length nie może zostać wykonane")
 
     _with_mock_httpx(wg, monkeypatch, handler)
     monkeypatch.setattr(wg, "run_gateway_tool", unexpected_tool)

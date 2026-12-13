@@ -332,6 +332,9 @@ Alternatywa bez treści może wtedy wrócić jako puste `stop`. Klient, który
 odczytuje tylko pierwszą alternatywę i korzysta z narzędzi, powinien używać
 `n: 1`.
 
+Przy `finish_reason: "length"` brama pomija wszystkie wywołania narzędzi z tej
+alternatywy. Zwracana klientowi alternatywa zachowuje treść i powód `length`.
+
 Przykład użycia bez klienta:
 
 ```bash

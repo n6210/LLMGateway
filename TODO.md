@@ -4,7 +4,7 @@ Endpoint `/mcp` pozostaje w backlogu. Sekcja `mcp_servers` konfiguruje połącze
 
 Flaga `server.expose_mcp_search` (wartość logiczna, domyślnie `false`) steruje wyłącznie wystawieniem `/mcp/`. Włączenie endpointu zachowuje działanie `srv_ddg_search` i `srv_web_fetch` w czacie. Sterowanie narzędziami dołączanymi do czatu pozostaje osobną decyzją, jeśli OpenCode ma widzieć tylko swój zestaw narzędzi.
 
-Prototyp transportu na `mcp==2.3.0` jest w `/home/btc/tmp/opencode/mcpproto/proto.py`. Próba z atrapą narzędzia potwierdziła klasyczne `initialize` (2025-11-25) oraz `server/discover`, `tools/list` i `tools/call` dla wersji 2026-07-28. Integracja z bramką i OpenCode pozostaje do sprawdzenia.
+Prototyp transportu na `mcp==2.3.0` jest w `mcpproto/proto.py` (w katalogie repo). Próba z atrapą narzędzia potwierdziła klasyczne `initialize` (2025-11-25) oraz `server/discover`, `tools/list` i `tools/call` dla wersji 2026-07-28. Integracja z bramką i OpenCode pozostaje do sprawdzenia.
 
 ## Implementacja
 

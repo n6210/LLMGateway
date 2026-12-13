@@ -1467,6 +1467,8 @@ async def _json_chat_step(client, url: str, payload: dict, gateway_names: set[st
         choice_index, owned = gateway_step
         return {**messages[choice_index], "tool_calls": owned}
 
+    # Routing zwraca tylko indeksy z calls, zbudowanego z messages.
+    # Pusta mapa, także dla finish_reason="length", oznacza usunięcie tool_calls.
     for index, visible in client_indices.items():
         message = messages[index]
         if visible:

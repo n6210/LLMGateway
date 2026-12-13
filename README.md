@@ -1,6 +1,6 @@
 # LLMProxy — bramka OpenAI/Ollama dla llama.cpp i Ollama
 
-**Wersja: 1.3.3** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway) · tag `v1.3.3`
+**Wersja: 1.3.4** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway)
 
 Jedno API, wielu backendów. Bramka (FastAPI) agreguje serwery **llama.cpp** i **Ollama**
 pod jeden adres i wystawia je jako:
@@ -9,10 +9,10 @@ pod jeden adres i wystawia je jako:
 - **Ollama-native** (`/api/tags`, `/api/show`) — dla discovery modeli w opencode,
 - **Ollama web-search** (`/api/web_search`, `/api/web_fetch`) — zgodne ze schematem `ollama.com/api/*`.
 
-Dodatkowo brama wykonuje **server-side tool loop**: ma własne narzędzia
-(wyszukiwanie DuckDuckGo, fetch stron) oraz mostkuje zdalne serwery **MCP**,
-dołącza je do każdego żądania chat completion i pętliuje wywołania narzędzi
-po stronie serwera — modele nie muszą mieć własnego mechanizmu tool calling.
+Dodatkowo brama wykonuje **server-side tool loop**: dołącza wyszukiwanie
+DuckDuckGo, pobieranie stron i narzędzia z serwerów MCP do żądania czatu
+i wykonuje ich wywołania po stronie serwera. Klient nie musi konfigurować
+własnych narzędzi. Model i backend muszą obsługiwać `tool_calls`.
 
 ---
 
@@ -48,7 +48,7 @@ konfigurowalne, więc można spinąć dowolną liczbę serwerów tego samego typ
 | `/v1/chat/completions` | POST | OpenAI | Chat z automatycznym tool loopem (stream i non-stream) |
 | `/api/web_search` | POST | Ollama-compatible | Wyszukiwanie sieciowe (DDG) |
 | `/api/web_fetch` | POST | Ollama-compatible | Pobranie i ekstrakcja treści strony |
-| `/version` | GET | JSON | Wersja bramki: `{"version": "1.3.3", "name": "LLMGateway"}` |
+| `/version` | GET | JSON | Wersja bramki: `{"version": "1.3.4", "name": "LLMGateway"}` |
 
 ### `/api/tags` — wymagane metadane
 
@@ -313,8 +313,15 @@ backends:
 3. Żądanie leci do backendu; jeśli model zwraca `tool_calls` wskazujące
    narzędia bramy, brama wykonuje je, dokłada wiadomości `role: "tool"`
    z wynikami i ponownie wysyła — maksymalnie `max_tool_iterations` kroków.
-4. Bez wywołań narzędzi odpowiedź jest zwracana (w stream — proxy do
-   upstreamu z `stream: true`).
+4. W trybie strumieniowania brama wysyła jedno żądanie `stream: true` na krok
+   modelu. Jeśli musi rozpoznać wywołania własnych narzędzi, buforuje zdarzenia
+   do końca kroku. Krok bez takich wywołań trafia do klienta jako SSE z tego
+   samego żądania. Przy braku dołączonych narzędzi bramy lub z
+   `tool_choice: "none"` strumień trafia do klienta na bieżąco.
+
+Jeśli w jednym kroku model wywoła narzędzia bramy i klienta, brama dołącza
+do historii tylko wykonane przez siebie wywołania i ich wyniki. W następnym
+kroku model ponownie ma dostęp do narzędzi klienta.
 
 Przykład użycia bez klienta:
 

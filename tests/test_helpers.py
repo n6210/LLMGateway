@@ -1,6 +1,7 @@
 """Testy czystych funkcji pomocniczych — bez sieci i bez live serwisu."""
 
 import ipaddress
+import json
 
 import pytest
 
@@ -530,6 +531,23 @@ def test_web_fetch_bad_max_chars_config_no_500(wg, monkeypatch):
     assert r.status_code == 200
 
 
+def test_web_fetch_endpoint_applies_tool_timeout(wg, monkeypatch):
+    import time
+
+    monkeypatch.setitem(wg.CFG, "server", {"tool_timeout": 0.01})
+    monkeypatch.setitem(wg.CFG, "fetch", {"enabled": True})
+
+    def slow_fetch(url):
+        time.sleep(0.1)
+        return None
+
+    monkeypatch.setattr(wg, "_fetch_public", slow_fetch)
+    with _client() as client:
+        response = client.post("/api/web_fetch", json={"url": "https://example.com"})
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Fetch timeout after 0.01s"}
+
+
 # --- Paczka C: SSRF, timeouty, modele, stream guard, ogon loopa ------------
 
 @pytest.mark.parametrize("ip", ["100.64.0.1", "100.100.20.30"])
@@ -634,13 +652,191 @@ def test_stream_without_gateway_tools_generates_once(wg, monkeypatch):
     assert calls["n"] == 1  # bez probe: tylko finalny stream
 
 
-def test_tool_loop_tail_is_502(wg, monkeypatch):
+def _chat_event(delta, finish_reason=None):
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+
+
+def _chat_sse(*events):
+    return "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events) + "data: [DONE]\n\n"
+
+
+@pytest.fixture
+def search_chat(wg, monkeypatch):
+    monkeypatch.setitem(wg.CFG, "search", {"enabled": True})
+
+
+def test_stream_with_search_available_replays_single_generation(wg, monkeypatch, search_chat):
+    import httpx
+
+    calls = []
+    stream = _chat_sse(
+        _chat_event({"role": "assistant", "reasoning_content": "myślę"}),
+        _chat_event({"content": "Cześć\u2028Witaj"}, "stop"),
+        {"choices": [], "usage": {"completion_tokens": 2}},
+    )
+
+    def handler(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(200, text=stream)
+
+    _with_mock_httpx(wg, monkeypatch, handler)
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": True,
+            "stream_options": {"include_usage": True},
+        })
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text == stream
+    assert len(calls) == 1
+    assert calls[0]["stream"] is True
+    assert calls[0]["tools"][0]["function"]["name"] == "srv_ddg_search"
+
+
+@pytest.mark.parametrize("with_client_tool", [False, True])
+def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat, with_client_tool):
+    import httpx
+
+    class FragmentedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for offset in range(0, len(wire_data), 17):
+                yield wire_data[offset:offset + 17]
+
+    searches = []
+    requests = []
+    first_calls = [
+        {"index": 0, "id": "search-1", "function": {"name": "srv_ddg_", "arguments": '{"query":"ż'}},
+    ]
+    if with_client_tool:
+        first_calls.append({"index": 1, "id": "client-1", "function": {"name": "local_tool", "arguments": "{}"}})
+    wire_data = _chat_sse(
+        _chat_event({"content": "wewnętrzny krok", "tool_calls": first_calls}),
+        _chat_event({"tool_calls": [{"index": 0, "function": {"name": "search", "arguments": 'ółw"}'}}]}),
+        _chat_event({}, "tool_calls"),
+    ).replace("\n", "\r\n").encode()
+    end = _chat_sse(_chat_event({"content": "Wynik"}, "stop"))
+    if with_client_tool:
+        end = _chat_sse(_chat_event({"tool_calls": [
+            {"index": 0, "id": "client-2", "function": {"name": "local_tool", "arguments": "{}"}},
+        ]}, "tool_calls"))
+
+    async def search(query, limit):
+        searches.append((query, limit))
+        return [{"title": "Artykuł", "href": "https://example.com/", "body": "Wynik"}]
+
+    def handler(req):
+        requests.append(json.loads(req.content))
+        if len(requests) == 1:
+            return httpx.Response(200, stream=FragmentedStream())
+        return httpx.Response(200, text=end)
+
+    monkeypatch.setattr(wg, "_search_web", search)
+    _with_mock_httpx(wg, monkeypatch, handler)
+    payload = {"model": "mock/m", "messages": [{"role": "user", "content": "Poszukaj żółwi"}], "stream": True}
+    if with_client_tool:
+        payload["tools"] = [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}]
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert response.text == end
+    assert searches == [("żółw", 5)]
+    assert [req["stream"] for req in requests] == [True, True]
+    assistant, result = requests[1]["messages"][1:]
+    assert [call["id"] for call in assistant["tool_calls"]] == ["search-1"]
+    assert result["tool_call_id"] == "search-1"
+    assert json.loads(result["content"])[0]["title"] == "Artykuł"
+
+
+@pytest.mark.parametrize("status", [400, 503])
+def test_buffered_chat_stream_preserves_upstream_http_status(wg, monkeypatch, search_chat, status):
+    import httpx
+
+    error = {"error": {"message": "Backend error"}}
+    _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(status, json=error))
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={"model": "mock/m", "stream": True})
+    assert response.status_code == status
+    assert response.json() == error
+
+
+def test_incomplete_stream_does_not_run_tools(wg, monkeypatch, search_chat):
+    import httpx
+
+    async def unexpected_tool(*args):
+        pytest.fail("Urwany strumień nie może wywołać narzędzia")
+
+    partial = _chat_event({"tool_calls": [
+        {"index": 0, "id": "search-1", "function": {"name": "srv_ddg_search", "arguments": '{"query":"test"}'}},
+    ]})
+    _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(200, text=f"data: {json.dumps(partial)}\n\n"))
+    monkeypatch.setattr(wg, "run_gateway_tool", unexpected_tool)
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={"model": "mock/m", "stream": True})
+    assert response.status_code == 502
+
+
+def test_disconnect_closes_buffered_upstream(wg, monkeypatch, search_chat):
+    import asyncio
+
+    import httpx
+
+    async def simulate_request():
+        upstream_open = asyncio.Event()
+        upstream_closed = asyncio.Event()
+
+        class WaitingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                upstream_open.set()
+                await asyncio.sleep(60)
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                upstream_closed.set()
+
+        _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(200, stream=WaitingStream()))
+        monkeypatch.setattr(wg, "gateway_tools", wg.build_builtin_tools())
+        incoming = iter([{
+            "type": "http.request",
+            "body": b'{"model":"mock/m","stream":true}',
+            "more_body": False,
+        }])
+
+        async def receive():
+            message = next(incoming, None)
+            if message:
+                return message
+            await upstream_open.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "scheme": "http", "method": "POST", "path": "/v1/chat/completions",
+            "headers": [(b"content-type", b"application/json")], "query_string": b"",
+            "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 4000),
+        }
+        await asyncio.wait_for(wg.app(scope, receive, send), timeout=1)
+        assert upstream_closed.is_set()
+
+    asyncio.run(simulate_request())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_loop_tail_is_502(wg, monkeypatch, stream):
     import httpx as _httpx
 
     calls = {"n": 0}
 
     def handler(req):
         calls["n"] += 1
+        if stream:
+            delta = {"tool_calls": [
+                {"index": 0, "id": str(calls["n"]), "function": {"name": "srv_fake", "arguments": "{}"}},
+            ]}
+            return _httpx.Response(200, text=_chat_sse(_chat_event(delta, "tool_calls")))
         return _httpx.Response(200, json={"choices": [{"message": {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "1", "type": "function",
@@ -667,7 +863,7 @@ def test_tool_loop_tail_is_502(wg, monkeypatch):
         monkeypatch.setattr(wg, "mcp_tool_map", {"srv_fake": ("s", "t")})
         monkeypatch.setattr(wg, "mcp_sessions", {"s": Sess()})
         r = client.post("/v1/chat/completions", json={
-            "model": "mock/m", "messages": [], "stream": True,
+            "model": "mock/m", "messages": [], "stream": stream,
         })
     assert r.status_code == 502
     assert r.json()["error"]["type"] == "tool_loop_exceeded"

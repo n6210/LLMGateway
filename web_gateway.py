@@ -10,9 +10,11 @@ import re
 import socket
 import sys
 import uuid
+from collections import defaultdict
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timezone
-from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 
 import httpx
 import httpx2
@@ -20,7 +22,8 @@ import trafilatura
 import yaml
 from ddgs import DDGS
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from urllib.parse import urlparse
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -29,7 +32,7 @@ from mcp.client.streamable_http import streamable_http_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
 
-__version__ = "1.3.3"
+__version__ = "1.3.4"
 
 def _resolve_config_path() -> Path:
     """Ścieżka configu: jawny `GATEWAY_CONFIG`, inaczej `config.yaml` obok
@@ -670,6 +673,39 @@ def _tool_timeout() -> float:
     return val if val > 0 else 60.0
 
 
+async def _search_web(query: str, limit: int) -> list[dict]:
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("Missing 'query' field")
+
+    def search():
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, max_results=limit))
+
+    return await asyncio.wait_for(asyncio.to_thread(search), timeout=_tool_timeout())
+
+
+async def _fetch_page(url: str, *, include_metadata: bool = False) -> dict | None:
+    if not isinstance(url, str) or not url.strip():
+        raise BlockedURLError("Missing 'url' field")
+    max_chars = _safe_int((CFG.get("fetch") or {}).get("max_chars"), default=12000, lo=1, hi=10_000_000)
+
+    def fetch():
+        downloaded = _fetch_public(url)
+        if not downloaded:
+            return None
+        markdown = trafilatura.extract(downloaded, output_format="markdown", include_links=include_metadata)
+        if not markdown:
+            return None
+        result = {"content": markdown[:max_chars]}
+        if include_metadata:
+            meta = trafilatura.extract_metadata(downloaded)
+            links = dict.fromkeys(re.findall(r"\]\((https?://[^)\s]+)\)", markdown))
+            result.update(title=(meta.title or "") if meta else "", links=list(links)[:100])
+        return result
+
+    return await asyncio.wait_for(asyncio.to_thread(fetch), timeout=_tool_timeout())
+
+
 async def run_gateway_tool(name: str, args_str) -> str:
     # Część backendów zwraca `arguments` jako gotowy obiekt, nie string JSON —
     # `json.loads(dict)` rzucał TypeError (nieobsłużony → HTTP 500).
@@ -687,12 +723,8 @@ async def run_gateway_tool(name: str, args_str) -> str:
         query = args.get("query", "")
         limit = _safe_int((CFG.get("search") or {}).get("max_results", 5), default=5, lo=1, hi=100)
 
-        def _ddg():
-            with DDGS() as ddgs:
-                return list(ddgs.text(query, max_results=limit))
-
         try:
-            results = await asyncio.wait_for(asyncio.to_thread(_ddg), timeout=_tool_timeout())
+            results = await _search_web(query, limit)
             return json.dumps(results, ensure_ascii=False) if results else "No results found."
         except TimeoutError:
             return f"Search timeout after {_tool_timeout():g}s"
@@ -701,15 +733,9 @@ async def run_gateway_tool(name: str, args_str) -> str:
 
     if name == "srv_web_fetch":
         url = args.get("url", "")
-        max_chars = _safe_int((CFG.get("fetch") or {}).get("max_chars", 12000), default=12000, lo=1, hi=10_000_000)
-
-        def _fetch():
-            downloaded = _fetch_public(url)
-            return trafilatura.extract(downloaded, output_format="markdown") if downloaded else None
-
         try:
-            text = await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=_tool_timeout())
-            return text[:max_chars] if text else f"Failed to fetch content from {url}"
+            page = await _fetch_page(url)
+            return page["content"] if page else f"Failed to fetch content from {url}"
         except TimeoutError:
             return f"Fetch timeout after {_tool_timeout():g}s"
         except Exception as exc:
@@ -924,6 +950,151 @@ async def open_stream_response(url: str, payload: dict):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+class _StreamedChatMessage:
+    """Składa wiadomość asystenta z delt jednej odpowiedzi modelu."""
+
+    def __init__(self):
+        self.text: dict[str, list[str]] = {}
+        self.calls: dict[int, dict] = {}
+        self.finished = False
+
+    def add_delta(self, delta: dict) -> None:
+        for field in ("content", "reasoning", "reasoning_content"):
+            part = delta.get(field)
+            if isinstance(part, str):
+                self.text.setdefault(field, []).append(part)
+
+        for position, part in enumerate(_as_list_of_dicts(delta.get("tool_calls"))):
+            index = part.get("index")
+            if not isinstance(index, int):
+                index = position
+            call = self.calls.setdefault(index, {"type": "function", "function": {}})
+            if isinstance(part.get("id"), str) and part["id"]:
+                call["id"] = part["id"]
+            function = part.get("function")
+            if not isinstance(function, dict):
+                continue
+            target = call["function"]
+            if isinstance(function.get("name"), str):
+                target["name"] = target.get("name", "") + function["name"]
+            arguments = function.get("arguments")
+            if isinstance(arguments, dict):
+                target["arguments"] = arguments
+            elif isinstance(arguments, str) and not isinstance(target.get("arguments"), dict):
+                target["arguments"] = target.get("arguments", "") + arguments
+
+    def for_gateway(self, names: set[str]) -> dict | None:
+        calls = [call for _, call in sorted(self.calls.items()) if _tool_fn_name(call) in names]
+        if not calls:
+            return None
+        message = {"role": "assistant", "content": None, "tool_calls": calls}
+        message.update({field: "".join(parts) for field, parts in self.text.items()})
+        return message
+
+
+async def _chat_sse_lines(response):
+    """SSE rozdziela wiersze po LF, CRLF lub CR, także na granicy fragmentów."""
+    pending = bytearray()
+    trailing_cr = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        if trailing_cr:
+            chunk = chunk.removeprefix(b"\n")
+        trailing_cr = chunk.endswith(b"\r")
+        lines = re.split(rb"\r\n|\r|\n", chunk)
+        pending.extend(lines[0])
+        if len(lines) > 1:
+            yield bytes(pending)
+            for line in lines[1:-1]:
+                yield line
+            pending = bytearray(lines[-1])
+    if pending:
+        yield bytes(pending)
+
+
+async def _chat_sse_events(response, buffer):
+    """Zachowuje pola SSE do odtworzenia i zwraca sklejone wiersze data."""
+    data: list[bytes] = []
+    async for line in _chat_sse_lines(response):
+        if buffer.tell() == 0:
+            line = line.removeprefix(b"\xef\xbb\xbf")
+        buffer.write(line + b"\n")
+        if not line:
+            if data:
+                yield b"\n".join(data)
+                data.clear()
+        else:
+            field, _, value = line.partition(b":")
+            if field == b"data":
+                data.append(value.removeprefix(b" "))
+    if data:
+        buffer.write(b"\n")
+        yield b"\n".join(data)
+
+
+async def _replay_chat_stream(buffer):
+    with buffer:
+        buffer.seek(0)
+        while chunk := buffer.read(64 * 1024):
+            yield chunk
+
+
+async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: set[str]):
+    # Duże odpowiedzi przenosimy do pliku tymczasowego. Po podjęciu decyzji
+    # odtwarzamy końcowe SSE albo odrzucamy zdarzenia kroku wewnętrznego.
+    buffer = SpooledTemporaryFile(max_size=1024 * 1024)
+    replay = False
+    choices: dict[int, _StreamedChatMessage] = defaultdict(_StreamedChatMessage)
+    try:
+        async with client.stream("POST", url, json=payload, timeout=_gen_timeout()) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                return JSONResponse(status_code=response.status_code, content=_safe_json(response))
+            active_stream = (client, response)
+            _active_streams.add(active_stream)
+            try:
+                done = False
+                async for data in _chat_sse_events(response, buffer):
+                    if not data.strip():
+                        continue
+                    if data.strip() == b"[DONE]":
+                        done = True
+                        break
+                    event = json.loads(data)
+                    if not isinstance(event, dict):
+                        raise ValueError("zdarzenie SSE nie zawiera obiektu JSON")
+                    if event.get("error"):
+                        return JSONResponse(status_code=502, content={"error": event["error"]})
+                    for position, choice in enumerate(_as_list_of_dicts(event.get("choices"))):
+                        index = choice.get("index")
+                        index = index if isinstance(index, int) else position
+                        message = choices[index]
+                        delta = choice.get("delta")
+                        if isinstance(delta, dict):
+                            message.add_delta(delta)
+                        if isinstance(choice.get("finish_reason"), str):
+                            message.finished = True
+                if not done and (not choices or not all(message.finished for message in choices.values())):
+                    raise ValueError("niekompletny strumień SSE")
+            finally:
+                _active_streams.discard(active_stream)
+        for _, choice in sorted(choices.items()):
+            message = choice.for_gateway(gateway_names)
+            if message is not None:
+                return message
+        result = StreamingResponse(
+            _replay_chat_stream(buffer), media_type="text/event-stream", background=BackgroundTask(buffer.close)
+        )
+        replay = True
+        return result
+    except (httpx.HTTPError, ValueError) as exc:
+        return _upstream_error(exc, url)
+    finally:
+        if not replay:
+            buffer.close()
+
+
 @app.get("/version")
 async def version():
     """Zwraca wersję bramki."""
@@ -1042,12 +1213,8 @@ async def ollama_web_search(request: Request):
         raise HTTPException(status_code=404, detail="Search disabled in config")
     limit = _safe_int(body.get("max_results"), default=5, lo=1, hi=10)
 
-    def _ddg():
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=limit))
-
     try:
-        raw = await asyncio.wait_for(asyncio.to_thread(_ddg), timeout=_tool_timeout())
+        raw = await _search_web(query, limit)
     except TimeoutError:
         raise HTTPException(status_code=502, detail=f"Search timeout after {_tool_timeout():g}s")
     except Exception as exc:
@@ -1069,33 +1236,19 @@ async def ollama_web_fetch(request: Request):
         raise HTTPException(status_code=400, detail="Missing 'url' field")
     if not (CFG.get("fetch") or {}).get("enabled"):
         raise HTTPException(status_code=404, detail="Fetch disabled in config")
-    max_chars = _safe_int((CFG.get("fetch") or {}).get("max_chars", 12000), default=12000, lo=1, hi=10_000_000)
-
-    def _fetch():
-        downloaded = _fetch_public(url)
-        if not downloaded:
-            return None
-        meta = trafilatura.extract_metadata(downloaded)
-        markdown = trafilatura.extract(downloaded, output_format="markdown", include_links=True)
-        return (meta.title if meta else None), markdown
-
     try:
-        out = await asyncio.to_thread(_fetch)
+        page = await _fetch_page(url, include_metadata=True)
     except BlockedURLError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except TimeoutError:
+        raise HTTPException(status_code=502, detail=f"Fetch timeout after {_tool_timeout():g}s")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Fetch error: {exc}")
 
-    if not out or not out[1]:
+    if not page:
         raise HTTPException(status_code=422, detail=f"Failed to fetch content from {url}")
 
-    title, markdown = out
-    links = list(dict.fromkeys(re.findall(r"\]\((https?://[^)\s]+)\)", markdown)))
-    return JSONResponse(content={
-        "title": title or "",
-        "content": markdown[:max_chars],
-        "links": links[:100],
-    })
+    return JSONResponse(content=page)
 
 
 @app.post("/v1/chat/completions")
@@ -1116,65 +1269,83 @@ async def chat_completions(request: Request):
 
     client_tools = [t for t in _as_list_of_dicts(body.get("tools")) if _tool_fn_name(t)]
     existing_names = {_tool_fn_name(t) for t in client_tools}
-    merged_tools = client_tools + [t for t in gateway_tools if t["function"]["name"] not in existing_names]
-
+    injected_tools = [t for t in gateway_tools if t["function"]["name"] not in existing_names]
+    gateway_tool_names = {t["function"]["name"] for t in injected_tools}
     messages = _as_list_of_dicts(body.get("messages"))
-    gateway_tool_names = {t["function"]["name"] for t in gateway_tools}
+    payload = {**body, "model": target_model, "messages": messages,
+               "tools": client_tools + injected_tools, "stream": want_stream}
 
-    # Brak narzędzi serwera = nie ma czego przechwytywać w pętli; strumieniuj
-    # od razu (wcześniej: pełna generacja probe + druga generacja finalna).
-    if want_stream and not gateway_tools:
-        final_payload = {**body, "model": target_model, "messages": messages,
-                         "tools": merged_tools, "stream": True}
-        return await open_stream_response(chat_url, final_payload)
+    if want_stream and (not gateway_tool_names or body.get("tool_choice") == "none"):
+        return await open_stream_response(chat_url, payload)
+    if not want_stream:
+        return await _chat_with_tools(chat_url, payload, gateway_tool_names, max_iter)
 
+    # Przed odesłaniem nagłówków SSE StreamingResponse nie nasłuchuje jeszcze
+    # rozłączenia. Przerwij w tym czasie generację i zamknij upstream.
+    async def cancel_on_disconnect(generation):
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        generation.cancel()
+
+    generation = asyncio.create_task(_chat_with_tools(chat_url, payload, gateway_tool_names, max_iter))
+    disconnect = asyncio.create_task(cancel_on_disconnect(generation))
+    try:
+        return await generation
+    except asyncio.CancelledError:
+        if disconnect.done() and not disconnect.cancelled() and disconnect.exception() is None:
+            return Response(status_code=499)
+        raise
+    finally:
+        disconnect.cancel()
+        with suppress(asyncio.CancelledError):
+            await disconnect
+
+
+async def _chat_with_tools(chat_url: str, payload: dict, gateway_tool_names: set[str], max_iter: int):
+    messages = payload["messages"]
     async with httpx.AsyncClient() as client:
-        data = {}
-        for step in range(max_iter):
-            probe = {
-                **body,
-                "model": target_model,
-                "messages": messages,
-                "tools": merged_tools,
-                "stream": False,
-            }
-            try:
-                resp = await client.post(chat_url, json=probe, timeout=_gen_timeout())
-            except httpx.HTTPError as exc:
-                return _upstream_error(exc, base_url)
-            if resp.status_code >= 400:
-                return JSONResponse(content=_safe_json(resp), status_code=resp.status_code)
+        for step in range(1, max_iter + 1):
+            if payload["stream"]:
+                outcome = await _buffered_chat_step(client, chat_url, payload, gateway_tool_names)
+                if not isinstance(outcome, dict):
+                    return outcome
+                msg = outcome
+            else:
+                try:
+                    resp = await client.post(chat_url, json=payload, timeout=_gen_timeout())
+                except httpx.HTTPError as exc:
+                    return _upstream_error(exc, chat_url)
+                data = _safe_json(resp)
+                if resp.status_code >= 400:
+                    return JSONResponse(content=data, status_code=resp.status_code)
+                err = data.get("error")
+                if isinstance(err, dict) and err.get("type") == "backend_error":
+                    return JSONResponse(status_code=502, content=data)
+                msg = None
+                for choice in _as_list_of_dicts(data.get("choices")):
+                    message = choice.get("message")
+                    if not isinstance(message, dict):
+                        continue
+                    calls = [tc for tc in _as_list_of_dicts(message.get("tool_calls"))
+                             if _tool_fn_name(tc) in gateway_tool_names]
+                    if calls:
+                        msg = {**message, "tool_calls": calls}
+                        break
+                if msg is None:
+                    return JSONResponse(content=data)
 
-            data = _safe_json(resp)
-            err = data.get("error")
-            if resp.status_code < 400 and isinstance(err, dict) and err.get("type") == "backend_error":
-                return JSONResponse(status_code=502, content=data)
-            choices = data.get("choices") if isinstance(data.get("choices"), list) else []
-            msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
-            msg = msg if isinstance(msg, dict) else {}
-            tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
-            srv_calls = [tc for tc in tool_calls if _tool_fn_name(tc) in gateway_tool_names]
-
-            if not srv_calls:
-                if want_stream:
-                    final_payload = {
-                        **body,
-                        "model": target_model,
-                        "messages": messages,
-                        "tools": merged_tools,
-                        "stream": True,
-                    }
-                    return await open_stream_response(chat_url, final_payload)
-                return JSONResponse(content=data)
-
+            # Do backendu trafiają tylko wywołania, dla których mamy wyniki.
             messages.append(msg)
-            for tc in srv_calls:
+            for tc in msg["tool_calls"]:
                 fn = tc["function"]
-                log.info("[step %d] Executing %s(%s)", step + 1, fn["name"], _args_preview(fn.get("arguments", "{}")))
-                result = await run_gateway_tool(fn["name"], fn.get("arguments", "{}"))
+                if not tc.get("id"):
+                    tc["id"] = str(uuid.uuid4())
+                arguments = fn.get("arguments", "{}")
+                log.info("[step %d] Executing %s(%s)", step, fn["name"], _args_preview(arguments))
+                result = await run_gateway_tool(fn["name"], arguments)
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": tc.get("id", str(uuid.uuid4())),
+                    "tool_call_id": tc["id"],
                     "name": fn["name"],
                     "content": result,
                 })
@@ -1222,4 +1393,3 @@ def run_server() -> None:
 
 if __name__ == "__main__":
     run_server()
-    

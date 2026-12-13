@@ -931,32 +931,51 @@ def test_buffered_chat_stream_preserves_upstream_http_status(wg, monkeypatch, se
 
 @pytest.mark.parametrize("buffered", [False, True], ids=["direct", "buffered"])
 @pytest.mark.parametrize(("status", "read_error"), [(429, "ReadError"), (503, "ReadTimeout")])
+@pytest.mark.parametrize("close_error_kind", ["close-ok", "httpx-close-error", "runtime-close-error"])
 def test_chat_stream_preserves_http_status_when_error_body_is_interrupted(
-    wg, monkeypatch, buffered, status, read_error,
+    wg, monkeypatch, buffered, status, read_error, close_error_kind,
 ):
     import httpx
 
+    close_error = {"httpx-close-error": httpx.CloseError, "runtime-close-error": RuntimeError}.get(close_error_kind)
+
     class InterruptedErrorBody(httpx.AsyncByteStream):
-        closed = False
+        close_calls = 0
 
         async def __aiter__(self):
             yield b'{"error":'
             raise getattr(httpx, read_error)("Treść odpowiedzi została przerwana")
 
         async def aclose(self):
-            self.closed = True
+            self.close_calls += 1
+            if close_error is not None:
+                raise close_error("Nie udało się zamknąć odpowiedzi")
+
+    class ErrorTransport(httpx.MockTransport):
+        close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+            if close_error is not None:
+                raise close_error("Nie udało się zamknąć transportu")
 
     body = InterruptedErrorBody()
+    transport = ErrorTransport(lambda req: httpx.Response(status, stream=body))
+    make_client = httpx.AsyncClient
     monkeypatch.setitem(wg.CFG, "search", {"enabled": buffered})
-    _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(status, stream=body))
+    monkeypatch.setattr(wg.httpx, "AsyncClient", lambda: make_client(transport=transport))
 
     with _client() as client:
         response = client.post("/v1/chat/completions", json={"model": "mock/m", "stream": True})
 
     assert response.status_code == status
-    assert response.json()["error"]["code"] == status
-    assert response.json()["error"]["message"]
-    assert body.closed
+    assert response.json() == {"error": {
+        "code": status,
+        "type": "backend_error",
+        "message": f"Backend zwrócił HTTP {status}. Odczyt treści odpowiedzi został przerwany.",
+    }}
+    assert body.close_calls == 1
+    assert transport.close_calls == 1
 
 
 def test_incomplete_stream_does_not_run_tools(wg, monkeypatch, search_chat):

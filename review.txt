@@ -231,3 +231,255 @@ już uszkodzonych zdarzeń, które klient mógłby potknąć; integralność
 wire dla zdarzeń poprawnych zachowana. Bez zmian pozostają z poprzednich
 sekcji: pkt 1 (mieszane wywołania bramka+klient — decyzja projektowa)
 oraz drobna uwaga o nieobjętym aread() przy błędzie sieci na 4xx/5xx.
+
+--------------------------------------------------------------------------------
+SPRAWDZENIE WARIANTU 4 MIESZANYCH WYWOŁAŃ (pkt 1 z pierwszego review)
+--------------------------------------------------------------------------------
+Data: 2026-12-13. Zakres: roboczy diff vs 506ced1 (1.3.5) w web_gateway.py,
+tests/test_helpers.py, README.md, TODO.txt (bump wersji roboczej do 1.3.6).
+TODO.txt opisuje decyzję użytkownika: bramka wykonuje własne narzędzia
+tylko w kroku, w którym wszystkie wywołania należą do niej. Testy: 132 passed.
+
+Implementacja (web_gateway.py):
+- _chat_tool_routing(gateway_names, client_names): klasyfikuje wywołania
+  z każdej choice; gdy pojawi się choć jedno wywołanie klienta (nazwa
+  z tools klienta i niebędące narzędziem bramki), gateway_step = None
+  dla całego kroku. Zwraca mapę client_indices: index oryginalny ->
+  nowy, ciągły index klienta, per choice.
+- SSE: _buffered_chat_step buforuje krok jak dotychczas; przy braku
+  kroku bramki replay przepuszcza zdarzenia przez _hide_gateway_sse_calls,
+  które usuwa fragmenty wywołań bramki/nieznanych, przemianowuje indeksy
+  pozostawionych, a choice bez żadnego pozostawionego wywołania zmienia
+  finish_reason tool_calls -> stop. Pola SSE (id/event/retry/komentarze)
+  są zachowywane; zmieniane zdarzenie jest re-serializowane zwartym
+  JSON-em (separators), więc dla zmienionych zdarzeń końcówki linii
+  normalizują się do LF, a nie-ASCII tekstu jest escapowane (\uXXXX) —
+  semantyka JSON bez zmian.
+- JSON: _json_chat_step stosuje tę samą decyzję; klient dostaje tylko
+  swoje wywołania (z oryginalnymi id), ukryta choice traci tool_calls
+  i dostaje finish_reason stop.
+- Czysty krok kliencki: client_indices puste -> replay bajt w bajt
+  (ścieżka szybka bez re-parsowania), JSON zwracany bez zmian.
+- Krok z wyłącznie nieznanymi wywołaniami (niesklasyfikowanymi ani jako
+  bramki, ani jako klienta): ValueError -> 502 upstream_error w obu
+  trybach. Świadoma zmiana zachowania, udokumentowana w README.
+
+Wyniki sond (osobny proces, mocki transportu; searches = wywołania
+_fake _search_web):
+A. Tylko nieznane wywołanie SSE i JSON -> 502 "backend zwrócił wyłącznie
+   nieznane wywołania narzędzi" (zgodne z README).
+B. Mieszany krok, nieciągłe indeksy fragmentów (10=bramka, 20=klient),
+   argumenty doklejane w drugiej delcie -> klient dostaje fragmenty
+   o indeksach 0 w obu deltach, id c1 zachowane, 0 searchy.
+C. Czysto kliencki SSE -> replay bajt w bajt identyczny z wire backendu.
+E. Multi-choice JSON (choice0 czysta bramka, choice1 czysty klient) ->
+   200, bramka nie wykonuje nic (searches=[]), choice0 sprowadzona do
+   message bez tool_calls i finish stop, choice1 nietknięta.
+G. Fragmenty bez pola index (fallback na pozycję w delcie) -> routing
+   i ukrywanie spójne, klient dostaje swoje wywołanie z index 0.
+H. Wywołanie klienta bez pola id (niezgodne z OpenAI, ale bywa) ->
+   przechodzi bez id, jak przed zmianą w czystym kroku klienckim;
+   bramka nie dopisuje id cudzym wywołaniom (robi to tylko dla swoich,
+   wewnętrznie). Osobna, drobna uwaga — klienci stricte wymagający id
+   mogliby się potknąć, ale uzupełnianie id za backendem to osobna
+   decyzja.
+I. Krok mieszany w CRLF z polami retry/id/event i data: ping ->
+   200; ping kanonizowany do ": ping", pola zachowane, zmienione
+   zdarzenie w LF / zwartym JSON-ie, niezmienione zdarzenie treści
+   zachowuje oryginalne formatowanie.
+J. Gateway + nieznane (bez klienta) -> bramka wykonuje swoje
+   (searches=['q']), nieznane po cichu znika z historii wewnętrznej;
+   odpowiedź końcowa poprawna.
+
+Test żywy na lokalnym LFM3 (izolowana instancja roboczego kodu 1.3.6
+na porcie 4001, backend llamaL :9931, model
+LiquidAI/LFM3-1.7B-GGUF:Q8_0; instancja zatrzymana po teście):
+- Bezpośrednie zapytanie do backendu z tym samym promptem (wymuszone
+  oba narzędzia naraz) i zestawem tools klienta+bramki: model wyemitował
+  DWA wywołania naraz — srv_ddg_search i local_note — czyli realnie
+  generuje kroki mieszane.
+- Przez bramkę 4001 (SSE, temperature 0): klient otrzymał wyłącznie
+  local_note z kompletnymi argumentami {"text":"hello note"} i
+  oryginalnym id; srv_ddg_search nieobecne w wire i NIEWYKONANE w tej
+  turze (brak linii Executing w logu bramki dla tury 1). Uwaga
+  metodologiczna: z samego wire klienta nie da się odróżnić kroku
+  mieszanego (srv ukryty) od czysto klienckiego — tu przemawia za
+  mieszanym bezpośredni wynik backendu przy tym samym prompcie oraz
+  brak wykonania po stronie bramki.
+- Tura 2 (klient odsyła wynik local_note, prosi o ponowne
+  srv_ddg_search): bramka wykonała srv_ddg_search raz (log Executing,
+  prawdziwe wywołanie DDG), odpowiedź końcowa HTTP 200. Zgodnie
+  z założeniem wariantu 4 model musi zgłosić nowe wywołanie bramki;
+  bramka nie przechowuje wywołań między żądaniami.
+
+Werdykt: wariant 4 działa zgodnie z opisem z TODO.txt i README —
+w kroku mieszanym klient dostaje tylko swoje wywołania z oryginalnymi
+identyfikatorami (SSE i JSON), bramka nie wykonuje swoich, czysty krok
+kliencki przechodzi bajt w bajt, a wyłącznie nieznane wywołania dają
+świadome 502. Pozostaje drobna uwaga H (cudze wywołanie bez id) —
+zachowanie niezmienione względem passthrough sprzed zmiany. Pkt 1
+z pierwszego review można uznać za zamknięty decyzją użytkownika
+i implementacją wariantu 4; /mcp nadal odłożone (osobny punkt TODO).
+
+--------------------------------------------------------------------------------
+REVIEW COMMITU 32e3eee — fix(sse): zachowaj status błędu backendu po przerwaniu odczytu
+--------------------------------------------------------------------------------
+Daty: 2026-12-13. Zakres: 32e3eee vs rodzic 6f41dd2; web_gateway.py (+24/-4),
+tests/test_helpers.py (+30). Testy po commicie: 140 passed. Commit zamyka
+drobną uwagę z pierwszego review (nieobjęte aread() przy błędzie sieci
+na 4xx/5xx): nowy helper _interrupted_error_body zwraca status backendu
+z type backend_error, gdy odczyt ciała odpowiedzi błędu zostanie przerwany
+(aread rzuca httpx.HTTPError) — w obu ścieżkach streamu:
+open_stream_response (direct) i _buffered_chat_step (buffered).
+
+ZNALEZIONY PROBLEM
+
+[minor] Wyjątek z aclose() w ścieżce błędu zastępuje zaplanowaną odpowiedź
+ze statusem backendu — web_gateway.py:939-941 oraz 1136-1142.
+Scenariusz: backend odpowiada 4xx/5xx, odczyt ciała zostaje przerwany
+(dokładnie przypadek naprawiany przez commit), a przy okazji zamknięcie
+strumienia transport zgłasza własny błąd.
+- Ścieżka direct (open_stream_response): return z _interrupted_error_body
+  jest w except, ale blok finally wykonuje await resp.aclose() przed
+  await client.aclose(). Jeśli resp.aclose() rzuci httpx.HTTPError,
+  wyjątek zastępuje zwróconą odpowiedź, client.aclose() jest pomijany,
+  a do klienta trafia nieobsłużony 500 zamiast np. 503.
+- Ścieżka buffered (_buffered_chat_step): return wewnątrz
+  async with client.stream(...) — jeśli __aexit__ (zamknięcie strumienia)
+  rzuci, wyjątek łapie zewnętrzny except (httpx.HTTPError, ValueError)
+  i klient dostaje 502 upstream_error zamiast właściwego statusu backendu.
+Weryfikacja reprodukcją (mock-transport z przerywanym aread i rzucającym
+aclose): direct -> HTTP 500 Internal Server Error, buffered -> HTTP 502.
+Warunek: transport, którego zamknięcie jest przerwane/rzuca na zerwanym
+połączeniu — przy standardowym httpx/httpcore rzadkie (stąd severity minor),
+ale jest to ten sam scenariusz zerwanego połączenia, który commit obsługuje.
+Sugerowana poprawka: tłumić (z logowaniem) wyjątki z zamykania w tych
+ścieżkach, np. osobne try/except httpx.HTTPError wokół każdego aclose(),
+tak aby client.aclose() wykonał się zawsze, a w ścieżce buffered return
+nie był zastępowany przez __aexit__.
+
+POZOSTAŁE UWAGI
+
+- Świadoma zmiana zachowania (zgodna z intencją commita): ReadTimeout
+  podczas odczytu ciała odpowiedzi, której nagłówki już przyszły, zwraca
+  teraz status backendu (np. 429/503, type backend_error) zamiast 504/502.
+  Szczegół wyjątku trafia tylko do logu; treść odpowiedzi zawiera jedynie
+  generyczny komunikat, a częściowo odczytane ciało jest odrzucane.
+  Rozsądne, ale warto, by było jawne.
+- Testy parametryzowane dobrze pokrywają obie ścieżki i oba rodzaje
+  przerwań (ReadError/ReadTimeout) oraz domknięcie strumienia; brakuje
+  przypadku z powyższego problemu (aclose rzucający wyjątek). Asercja
+  dotycząca komunikatu sprawdza tylko niepustość
+  (response.json()["error"]["message"] bez porównania do treści).
+
+Podsumowanie: commit poprawnie zachowuje status backendu przy przerwaniu
+aread() w obu ścieżkach streamingu (140 testów przechodzi), z wyjątkiem
+opisanego przypadku rzucającego aclose(), który w obu ścieżkach cofa efekt
+poprawki (500 direct / 502 buffered).
+
+--------------------------------------------------------------------------------
+REVIEW ZMIAN NIEZACOMMITOWANYCH — _close_upstream (naprawa uwagi do 32e3eee)
+--------------------------------------------------------------------------------
+Data: 2026-12-13. Zakres: roboczy diff web_gateway.py (+20/-4 w kodzie),
+tests/test_helpers.py (+31/-11), review.txt. Testy: 144 passed.
+
+Werdykt: zmiana poprawnie zamyka problem z review 32e3eee — wyjątki
+httpx.HTTPError z aclose() nie zastępują już odpowiedzi ze statusem
+backendu w żadnej ze ścieżek.
+- Nowy helper _close_upstream (web_gateway.py:905-909) woła aclose()
+  w try/except httpx.HTTPError z logiem ostrzeżenia.
+- open_stream_response: finally używa helpera dla resp i client —
+  błąd zamknięcia strumienia nie gubi _interrupted_error_body ani
+  nie pomija zamknięcia klienta.
+- _buffered_chat_step: odpowiedź błędu zamykana helperem w finally
+  jeszcze wewnątrz client.stream(); wyjście z kontekstu nie zamyka
+  jej ponownie (idempotencja aclose w httpx — potwierdzone asercją
+  close_calls == 1 w teście). _safe_json po aread() działa na
+  cache'owanej treści, więc oryginalne ciało błędu backendu jest
+  zachowane.
+- _chat_with_tools: ręczny try/finally z _close_upstream(client)
+  zamiast async with httpx.AsyncClient() — błędy zamknięcia klienta
+  logowane i tłumione zamiast zastępować wynik pętli narzędzi.
+
+JEDNA UWAGA RESZTKOWA
+
+[minor] _close_upstream tłumi tylko httpx.HTTPError (l. 908). Jeśli
+aclose() rzuci wyjątek spoza hierarchii httpx (np. RuntimeError
+z niestandardowego transportu/streama), zachowanie sprzed poprawki
+wraca: w ścieżce direct odpowiedź 503 zastępuje nieobsłużony 500
+(potwierdzone reprodukcją probe_aclose3), w ścieżce buffered wyjątek
+z __aexit__/finally nie jest łapany przez zewnętrzne
+except (httpx.HTTPError, ValueError).
+Severity niska i warunkowa: standardowy transport httpx/httpcore
+owija błędy sieciowe w hierarchię httpx.HTTPError, więc scenariusz
+wymaga niestandardowego komponentu rzucającego inne wyjątki przy
+zamykaniu. Jeśli helper ma być zabezpieczeniem "zamknięcie nigdy
+nie zmienia odpowiedzi", szerszy byłby except Exception z logowaniem;
+obecny zakres jest defensible, ale warto, żeby był świadomy.
+
+ZMIANY ZACHOWANIA (oczekiwane)
+
+- Błędy zamknięcia klienta w _chat_with_tools są teraz tłumione
+  z logiem zamiast propagować — zgodne z celem zmiany.
+
+TESTY
+
+Parametryzacja close-ok/close-error dla obu ścieżek i obu statusów jest
+adekwatna: wymusza błędy zamknięcia zarówno strumienia, jak i transportu;
+asercje obejmują dokładną treść odpowiedzi (w tym komunikatu — uwaga
+z poprzedniego review domknięta), jednokrotne zamknięcie strumienia
+oraz jednokrotne zamknięcie klienta/transportu. Brak wyłącznie przypadku
+z powyższej uwagi (wyjątek nie-httpx z aclose).
+review.txt w tym diffie to wyłącznie dopisywane sekcje review —
+bez wpływu na runtime.
+
+--------------------------------------------------------------------------------
+REVIEW ZMIAN NIEZACOMMITOWANYCH — _close_upstream z except Exception (iteracja 2)
+--------------------------------------------------------------------------------
+Data: 2026-12-13. Zakres: roboczy diff web_gateway.py, tests/test_helpers.py,
+review.txt. Testy: 148 passed (nowe kombinacje runtime-close-error
+przechodzą dla obu ścieżek).
+
+Werdykt: brak błędów blokujących. Rozszerzenie helpera do
+except Exception z exc_info tylko dla błędów spoza httpx
+(web_gateway.py:905-913) usuwa również resztkowy przypadek
+z poprzedniego review — błędy zamknięcia nie zastępują odpowiedzi
+ze statusem backendu ani w ścieżce direct, ani buffered, ani przy
+zamykaniu klienta pętli narzędzi.
+- CancelledError/KeyboardInterrupt celnie nie są łapane
+  (dziedziczą po BaseException), więc anulowanie żądania nadal
+  propaguje poprawnie także podczas sprzątania w finally.
+- Ścieżka buffered: jawne _close_upstream(response) w finally przed
+  return nie powoduje podwójnego zamknięcia przy wyjściu
+  z client.stream() — httpx oznacza odpowiedź jako zamkniętą przed
+  stream.aclose() (potwierdzone w źródle httpx Response.aclose
+  i asercją close_calls == 1), a _safe_json po aread() działa na
+  cache'owanej treści.
+- _chat_with_tools: ręczny try/finally z helperem zachowuje
+  semantykę zamknięcia klienta na wszystkich wyjściach (return,
+  wyjątek, tool_loop_exceeded); błędy zamknięcia nie przesłaniają
+  oryginalnego wyniku ani wyjątku.
+
+DROBNE UWAGI
+
+- [minor / świadomy trade-off] except Exception tłumi też błędy
+  programistyczne w ścieżce zamykania (np. RuntimeError
+  z synchronicznego streama), nie tylko błędy sieciowe. Kompensuje
+  to exc_info=True dla błędów nie-httpx, więc awaria jest widoczna
+  w logu z tracebackiem — akceptowalne dla helpera sprzątającego,
+  ale realny bug w aclose() nie objawi się niczym poza logiem.
+- [spójność, poza zakresem tego diffu] finally generatora
+  w open_stream_response (ścieżka udanego streamu, ok. l. 965)
+  nadal wywołuje surowe resp.aclose()/client.aclose() bez helpera.
+  Kod niezmieniony tym diffem, a konsekwencja mniejsza (nagłówki 200
+  już wysłane, nie ma odpowiedzi do zachowania) — kandydatura
+  do ujednolicenia przy okazji.
+
+TESTY
+
+Parametryzacja close-ok/httpx-close-error/runtime-close-error
+dla obu ścieżek i obu statusów (12 kombinacji) adekwatnie wymusza
+błędy zamknięcia zarówno strumienia, jak i transportu; asercje
+obejmują dokładną treść odpowiedzi, jednokrotne zamknięcie
+strumienia oraz jednokrotne zamknięcie klienta/transportu.
+review.txt — wyłącznie dopisywane sekcje dokumentacyjne.

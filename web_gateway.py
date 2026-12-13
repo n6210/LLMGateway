@@ -902,6 +902,17 @@ def _interrupted_error_body(status: int, url: str, exc: httpx.HTTPError) -> JSON
     }})
 
 
+async def _close_upstream(resource: httpx.Response | httpx.AsyncClient, url: str) -> None:
+    try:
+        await resource.aclose()
+    except Exception as exc:
+        # Błąd sprzątania nie powinien przesłonić odpowiedzi backendu.
+        log.warning(
+            "błąd zamykania %s dla backendu '%s': %s",
+            type(resource).__name__, url, exc, exc_info=not isinstance(exc, httpx.HTTPError),
+        )
+
+
 def _gen_timeout() -> httpx.Timeout:
     """Timeout dla żądań generowania (LLM).
 
@@ -937,8 +948,8 @@ async def open_stream_response(url: str, payload: dict):
         except httpx.HTTPError as exc:
             return _interrupted_error_body(resp.status_code, url, exc)
         finally:
-            await resp.aclose()
-            await client.aclose()
+            await _close_upstream(resp, url)
+            await _close_upstream(client, url)
         try:
             content = json.loads(body)
         except Exception:
@@ -1139,6 +1150,10 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
                     await response.aread()
                 except httpx.HTTPError as exc:
                     return _interrupted_error_body(response.status_code, url, exc)
+                finally:
+                    # HTTPX oznacza odpowiedź jako zamkniętą przed zamknięciem
+                    # transportu. Wyjście z client.stream() niczego już nie zamyka.
+                    await _close_upstream(response, url)
                 return JSONResponse(status_code=response.status_code, content=_safe_json(response))
             active_stream = (client, response)
             _active_streams.add(active_stream)
@@ -1446,7 +1461,8 @@ async def _chat_with_tools(
     chat_url: str, payload: dict, gateway_names: set[str], client_names: set[str], max_iter: int,
 ):
     messages = payload["messages"]
-    async with httpx.AsyncClient() as client:
+    client = httpx.AsyncClient()
+    try:
         for step in range(1, max_iter + 1):
             if payload["stream"]:
                 outcome = await _buffered_chat_step(client, chat_url, payload, gateway_names, client_names)
@@ -1475,6 +1491,8 @@ async def _chat_with_tools(
             "code": 502, "type": "tool_loop_exceeded",
             "message": f"Model przekroczył limit {max_iter} kroków narzędzi bez finalnej odpowiedzi.",
         }})
+    finally:
+        await _close_upstream(client, chat_url)
 
 
 import uvicorn

@@ -1,0 +1,226 @@
+LLMGateway — TODO / ustalenia / backlog
+=========================================
+Stan na 2026-12-13: HEAD bd29901, wersja w commicie 1.3.4, testy 131/131.
+Wersja 1.3.5 jest wpisana w web_gateway.py i README.md w katalogu roboczym.
+Ostatni tag i lokalna referencja origin/main wskazują v1.3.3 (e8b8c3d).
+Dostępny web_gateway.pyz nadal zawiera wersję 1.3.4.
+Działająca usługa na porcie 4000 nadal zwraca 1.3.3.
+
+Zasady pracy (przyjęte w trakcie projektu):
+- Każdy fix/paczka: najpierw konkretna propozycja zmiany, akceptacja użytkownika, potem implementacja.
+- Po każdej paczce: testy (pytest), osobny commit, push (master:main), restart live i weryfikacja /version.
+- config.yaml jest gitignore'owany; config.yaml.example to śledzony szablon.
+- Użytkownik komunikuje się po polsku; commit działa w repo lokalnie na master, push: git push origin master:main.
+
+--------------------------------------------------------------------------------
+ZAKOŃCZONE (nie ruszać bez potrzeby)
+--------------------------------------------------------------------------------
+[x] R1-R3: /api/show błędy httpx -> 504/502; _safe_int dla max_results; walidacja configu przy starcie.
+[x] O1:    throttlowane warningi o nieosiągalnych backendach w /v1/models i /api/tags.
+[x] O4:    katalog tests/ (pytest), requirements-dev.txt, opis testów w README.
+[x] P1#1:  logowanie urwanego strumienia proxy web UI zamiast tracebacku ASGI.
+[x] P1#2:  wymagana sekcja server w walidacji (czytelny błąd zamiast KeyError).
+[x] P1#3:  MCP: czytelny błąd dla nie-słownikowego wpisu w configu.
+[x] P1#4:  _as_list_of_dicts dla tools/messages (brak HTTP 500 na nie-listach).
+[x] P1#5:  referer-routing web UI nie przechwytuje własnych ścieżek bramki (_GATEWAY_OWN_PATHS).
+[x] P2#6:  throttle warningu "model bez prefiksu" per nazwa modelu (60 s).
+[x] P2#7:  open_stream_response: prawdziwy status 4xx/5xx backendu na streamie (nie 200+JSON w SSE).
+[x] P2#8:  walidacja typów server.port/request_timeout/max_tool_iterations.
+[x] P2#9:  webui:true przy type=ollama to warning, nie błąd configu.
+[x] P2#10: pusty/blank prefix traktowany jak brak -> fallback do klucza backendu.
+[x] P2#11: chat_completions używa _upstream_error (dedup obsługi 504/502).
+[x] P2#12/13/14: literówka w _safe_json, wersja 1.3.0, typ IPv4Network|IPv6Network.
+[x] P2#15: allowlista IP dopasowuje IPv4-mapped IPv6 (::ffff:x.x.x.x).
+[x] P2#16: SSRF w /api/web_fetch i srv_web_fetch (tylko http/https, blokada sieci
+           prywatnych/lokalnych, walidacja każdego przekierowania).
+[x] Fix shutdownu: GatewayServer domyka aktywne strumienie proxy (_active_streams)
+           przed czekaniem uvicorna; restart bez tracebacku CancelledError.
+[x] build_pyz.sh: zipapp web_gateway.pyz (nie bundluje zależności; wymaga
+           interpretera np. .venv z requirements.txt).
+
+Paczka A (walidacja żądań i configu):
+[x] A1: nie-dict JSON, model/query/url nie-string, zepsute wpisy tools
+        ({"function": null}) -> 400 zamiast 500; helper _tool_fn_name;
+        argumenty narzędzi nie-obiektowe -> czytelny błąd narzędzia.
+[x] A2: allowed_ips jako string = pojedynczy wpis (koniec cichego fail-open
+        przez iterację po znakach stringa).
+[x] A3: zakres portu 1-65535, request_timeout >= 0, graceful_shutdown >= 0,
+        duplikaty prefiksów backendów, typy sekcji search/fetch, transport MCP
+        tylko stdio/http, top-level YAML musi być mapą, server:null czytelny błąd.
+
+Paczka B (ścieżka configu):
+[x] B: config.yaml szukany obok skryptu / pliku .pyz niezależnie od cwd:
+       GATEWAY_CONFIG > katalog modułu (__file__) > katalog argv[0] > cwd.
+
+Paczka A-bis (po ponownym review):
+[x] allowed_ips: nieprawidłowy wpis = błąd walidacji na starcie; parse_allowed_ips
+    rzuca ValueError, gdy żaden wpis nie jest poprawny (fail-closed).
+[x] Duplikat prefiksu pomija backendy enabled:false; resolve_backend wybiera
+    NAJDLUŻSZY dopasowany prefiks (a/ vs a/b/ -> model a/b/x idzie do b).
+[x] Walidacja server.host (niepusty string) oraz search.max_results /
+    fetch.max_chars (int >= 1); runtime używa _safe_int (fetch.max_chars="abc"
+    nie daje już 500 w /api/web_fetch).
+[x] Argumenty narzędzi jako gotowy dict (nie string JSON) obsłużone w
+    run_gateway_tool (wcześniej nieobsłużony TypeError -> 500).
+[x] _safe_json zawsze zwraca dict; backend zwracający listę/string z 200 ->
+    w czacie 502 backend_error zamiast 500.
+
+Paczka C:
+[x] C1: stream bez narzędzi serwera generuje tylko RAZ (guard przed probe,
+        gdy gateway_tools puste). Przed 1.3.4 stream z narzędziami wykonywał
+        probe i finalną generację.
+[x] C2: SSRF: predykat `not ip.is_global` (łapie też CGNAT 100.64/10, zakres
+        Tailscale, którego is_private w Pythonie 3.12 nie obejmował) +
+        limit pobierania 5 MB przy streamowaniu (było: resp.text bez limitu).
+[x] C3: tool_timeout (server.tool_timeout, domyślnie 60 s): wait_for na DDG
+        (tool i endpoint /api/web_search), narzędzie srv_web_fetch i MCP call_tool;
+        timeout proxy web UI: connect=10 s (było 300 s na wszystko).
+[x] C4: /v1/models i /api/tags odpytywane równolegle (asyncio.gather,
+        kolejność backendów zachowana) i odporne per-wpis (jeden zły wpis
+        nie ucina reszty listy danego backendu; created nie-liczbowe -> 0).
+[x] C5: ogon tool-loopa po max_tool_iterations -> 502 tool_loop_exceeded
+        (było: 200 + surowy JSON, także dla klienta streamującego).
+
+Paczka D (drobiazgi P3):
+[x] Jawne proxy_headers/forwarded_allow_ips w uvicornie (helper
+    _uvicorn_kwargs + walidacja typu + dokumentacja). Domyślnie uvicorn ufa
+    X-Forwarded-* tylko od 127.0.0.1/::1 — ustawiamy świadomie.
+[x] Sanityzacja nazw narzędzi MCP do ^[A-Za-z0-9_-]{1,64}$ z hash-sufiksem
+    przy przycinaniu i sufiksami -2/-3 przy kolizjach (_sanitize_tool_name).
+[x] Log argumentów narzędzi przycięty do 200 znaków (_args_preview).
+[x] _GATEWAY_OWN_PATHS z normalizacją trailing slash (/api/tags/ nie jest
+    przechwytywane przez referer-proxy web UI).
+[x] want_stream tylko dla boolean True (string "false" nie jest streamem).
+[x] Przekierowanie HTTP bez nagłówka Location traktowane jak odpowiedź
+    finalna, nie "zbyt wiele przekierowań".
+
+--------------------------------------------------------------------------------
+ZAKOŃCZONE W 1.3.4 — narzędzia sieciowe w zwykłym czacie bramki
+--------------------------------------------------------------------------------
+Cel użytkownika: wyszukiwanie i pobieranie stron ma działać przez zwykły
+/v1/chat/completions, także gdy klient nie obsługuje MCP ani własnych
+narzędzi. Model i backend muszą obsługiwać tool_calls.
+[x] _search_web i _fetch_page współdzielą pobieranie i timeouty między srv_*
+    i REST. Od 1.3.4 także /api/web_fetch respektuje server.tool_timeout.
+[x] Strumieniowanie: jedno żądanie stream:true na krok modelu. Bramka składa
+    delty tool_calls, uruchamia własne narzędzia i odsyła końcowe SSE z już
+    wykonanego żądania. Przy dołączonych narzędziach bramki zdarzenia są
+    buforowane do końca kroku. Przy braku takich narzędzi lub tool_choice:none
+    strumień przechodzi na bieżąco.
+[x] Obecna obsługa kroku mieszanego: bramka zapisuje własne wywołania i ich
+    wyniki. Problem wywołań klienta opisano niżej w otwartych punktach review.
+[x] Test lokalny llama.cpp z LFM3-1.7B: jedno wywołanie modelu dla zwykłej
+    odpowiedzi, dwa przy użyciu search albo fetch. Model dostał rzeczywisty
+    wynik wyszukiwarki i treść pobranej strony.
+
+Poprawka SSE (bd29901, weryfikacja w review.txt):
+[x] W buforowanym SSE tekstowe data: ping staje się komentarzem : ping.
+    Zdarzenia z uszkodzonym JSON-em lub nieprawidłowym UTF-8 są pomijane.
+[x] Strumień bez [DONE] ani finish_reason nadal zwraca 502, podobnie jak
+    poprawny JSON, który nie jest obiektem. Zakończenia CRLF są zapisywane
+    jako LF. Testy automatyczne: 131/131.
+
+Otwarte punkty z review.txt:
+[ ] Wybrać obsługę kroku mieszanego w streamie i bez streamu. Obecnie
+    wywołanie narzędzia klienta może zniknąć, jeśli model zgłosi je razem
+    z wywołaniem bramki i nie powtórzy go w następnym kroku.
+[ ] Niski priorytet: zachować znany status HTTP 4xx/5xx backendu, gdy
+    odczyt ciała odpowiedzi (aread) kończy się błędem połączenia.
+
+--------------------------------------------------------------------------------
+OPCJONALNIE — przychodzący endpoint MCP dla klientów takich jak OpenCode
+--------------------------------------------------------------------------------
+Status: /mcp pozostaje w backlogu. Istniejące mcp_servers to konfiguracja
+połączeń wychodzących bramki (np. Exa).
+
+Propozycja: server.expose_mcp_search (bool, domyślnie false) steruje wyłącznie
+wystawieniem /mcp/. Włączenie endpointu zachowuje działanie srv_ddg_search
+i srv_web_fetch w czacie. Jeśli OpenCode miałby widzieć tylko swój zestaw
+narzędzi, sterowanie wstrzykiwaniem do czatu to osobna decyzja.
+
+Prototyp transportu na mcp==2.3.0: /home/btc/tmp/opencode/mcpproto/proto.py.
+Osobna próba z atrapą narzędzia potwierdziła klasyczne initialize (2025-11-25)
+oraz server/discover, tools/list i tools/call dla 2026-07-28. Integracja z
+bramką i OpenCode pozostaje do sprawdzenia.
+
+Implementacja /mcp:
+[ ] Serwer MCPServer("LLMGateway") z narzędziami:
+      web_search(query, max_results=5)  — tylko gdy search.enabled
+      web_fetch(url)                    — tylko gdy fetch.enabled
+    (SDK 2.x: MCPServer z mcp.server.mcpserver; FastMCP to nazwa z 1.x.
+     requirements.txt ma mcp==2.3.0 przypięte — API stabilne.)
+[ ] Mount: app.mount("/mcp", server.streamable_http_app(
+        stateless_http=True,            # brak trwałych sesji SSE przy shutdownie
+        streamable_http_path="/",
+        transport_security=...))       # patrz niżej: polityka Host
+    Klient łączy się z adresem Z końcowym slashem: http://127.0.0.1:4000/mcp/
+    (POST na /mcp bez ukośnika robi redirect 307 na /mcp/).
+[ ] Uruchomić session_manager.run() w obecnym lifespanie przed yield.
+    Przy awarii startu MCP: log i czytelne 503 na /mcp/, reszta bramki działa.
+[ ] Dopisać "/mcp" do _GATEWAY_OWN_PATHS (ochrona przed referer-proxy).
+    Allowlista IP (middleware) obejmuje mount automatycznie.
+[ ] Włączyć walidację Host i Origin. Domyślne adresy lokalne, jawne wpisy dla
+    LAN lub reverse proxy. Allowlista IP sprawdza adres klienta.
+[ ] Ostrzeżenie (README, ew. walidacja): nie wpisywać bramki samej siebie do
+    jej własnego mcp_servers, żeby uniknąć odwołania do samej siebie.
+
+Strona OpenCode (V2, mcp.servers) — do udokumentowania w README:
+  "llmgateway": { "type": "remote", "url": "http://127.0.0.1:4000/mcp/",
+                  "codemode": false }
+  -> narzędzia llmgateway_web_search / llmgateway_web_fetch po stronie klienta.
+  protocol: auto jest domyślny. legacy zostawić jako wariant zgodności.
+  codemode: false pokazuje narzędzia wprost (nazwy <serwer>_<narzędzie>).
+
+Testy do paczki /mcp:
+[ ] walidacja typu expose_mcp_search (bool);
+[ ] przy obu wartościach flagi zachować narzędzia czatu według search.enabled
+    oraz fetch.enabled;
+[ ] /mcp: initialize + tools/list + tools/call dla web_search i web_fetch
+    (z mockami DDG/pobierania — bez sieci), 404 przy domyślnym configu;
+[ ] integracja na żywo: opencode mcp list widzi serwer jako connected i czat
+    faktycznie wywołuje jego narzędzia.
+
+--------------------------------------------------------------------------------
+OPCJONALNIE — plugin dla natywnego websearch OpenCode
+--------------------------------------------------------------------------------
+OpenCode V2 plugin API ma ctx.websearch.transform — plugin rejestruje providera
+(np. id "llmgateway"), którego execute() woła POST /api/web_search bramki
+i mapuje wyniki do {url,title,content,time:{}}. Provider taki zasila natywne
+narzędzie websearch OpenCode. Plik: ~/.config/opencode/plugins/<pkg>/index.ts,
+wybór w configu: "websearch": { "provider": "llmgateway" }.
+Przy jednoczesnym użyciu pluginu i narzędzi czatu model zobaczy dwa narzędzia
+wyszukiwania. Plugin websearch nie obejmuje pobierania stron.
+Znane community pluginy (opencode-ollama-websearch) celują w ollama.com
+i wymagają OLLAMA_API_KEY — do bramki lokalnej potrzebny własny/fork.
+
+Fakty o OpenCode (zweryfikowane w dokumentacji V2 2026-12-13):
+- Natywne websearch providerzy: exa, firecrawl, parallel, tavily, tinyfish
+  (+ claude-agent). Providera "ollama" NIE ma — wpis
+  {"websearch": {"provider": "ollama"}} nie zadziała.
+- Endpointy /api/web_search i /api/web_fetch bramki są zgodne ze schematem
+  ollama.com/api/*, ale sam OpenCode ich natywnie nie woła.
+- Ollama (oficjalnie) wykonuje pętlę narzędzi PO STRONIE KLIENTA:
+  /api/web_search to REST dla klienta, model zwraca tool_calls klientowi.
+
+--------------------------------------------------------------------------------
+ŚWIADOME RYZYKA RESZTKOWE (zaakceptowane, bez planu naprawy teraz)
+--------------------------------------------------------------------------------
+[ ] Buforowanie SSE przy aktywnych narzędziach bramki opóźnia pierwszy tekst
+    do końca kroku. Można zmierzyć czas do pierwszego tekstu i czas do końca
+    odpowiedzi na używanych modelach, jeśli opóźnienie przeszkadza w pracy.
+[ ] DNS-rebinding TOCTOU w _fetch_public: walidacja rozwiązuje hosta,
+    httpx rozwiązuje go ponownie przy pobieraniu. Pełne pinowanie IP przy
+    HTTPS wymaga własnego transportu/SNI — nieproporcjonalne. SSRF nadal
+    blokuje prywatne/lokalne cele przy każdej kontroli (w tym przekierowania).
+
+--------------------------------------------------------------------------------
+Drobne / opcjonalne na przyszłość
+--------------------------------------------------------------------------------
+[ ] Timeouty wątków: asyncio.wait_for na to_thread nie ubija wątku DDG/fetch —
+    odpowiedź wraca po tool_timeout, wątek kończy się sam. Akceptowane.
+[ ] Log "Executing" nadal pokazuje początek argumentów (przycięte do 200).
+[ ] MCP po stronie bramki: mcp_sessions/mcp_tool_map nie czyszczone przy
+    shutdownie lifespanu — nieszkodliwe przy restarcie procesu.
+[ ] Brak configu poziomu logowania i request-id — świadomie pominięte.
+[ ] Nazwa `codemode` w OpenCode: domyślnie true (narzędzia grupowane
+    tools.<serwer>.<narzędzie>); false = natywna lista narzędzi.

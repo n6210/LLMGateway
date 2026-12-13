@@ -1,0 +1,233 @@
+Review zmian: tool calling w streamie + refaktor search/fetch
+============================================================
+Data: 2026-12-13. Zakres diff vs HEAD (e8b8c3d, wersja 1.3.3):
+web_gateway.py (+352/-100), tests/test_helpers.py (+200), README.md (+21).
+Testy po zmianach: 127 passed (było 118). Żadnych zmian nie wprowadzono
+podczas review (tylko odczyt + reprodukcje przez TestClient/obce procesy
+z mockami transportu w /home/btc/tmp/opencode/probe_review*.py).
+
+Co zrobiono w tej zmianie (kontekst):
+- Zamiast probe stream:false + drugiej generacji stream:true, bramka przy
+  streamie wysyła jedno żądanie stream:true na krok modelu, buforuje SSE
+  do SpooledTemporaryFile (1 MB RAM, dalej plik tymczasowy), składa
+  wiadomość asystenta z delt (_StreamedChatMessage), wykrywa własne
+  wywołania (graf _buffered_chat_step/_chat_with_tools), a gdy ich nie ma
+  — odtwarza klientowi ten sam strumień z bufora.
+- Refaktor z TODO.txt: wspólne _search_web / _fetch_page używane przez
+  run_gateway_tool oraz endpointy /api/web_search, /api/web_fetch.
+- Watcher rozłączenia klienta podczas buforowania (cancel_on_disconnect):
+  przed odesłaniem nagłówków SSE nic nie słucha rozłączenia, więc po
+  http.disconnect generacja jest anulowana i upstream zamykany.
+
+Werdykt ogólny: kierunek dobry, implementacja w przeważającej części
+poprawna; przed commitem wskazane naprawy 1-2 poniżej.
+
+--------------------------------------------------------------------------------
+BŁĘDY (potwierdzone reprodukcjami)
+--------------------------------------------------------------------------------
+1. [istotny] Mieszane wywołania (bramka + klient) w jednym kroku.
+   Klient otrzymuje tylko wywołania bramki; cudzy tool_call (klienta) jest
+   po cichu wyrzucany z historii — klient nigdy go nie wykonuje.
+   Zmierzony przykład (stream): backend zwraca srv_ddg_search + local_tool
+   -> do backendu wraca tylko gateway call + wynik wyszukiwania, finalna
+   odpowiedź bez local_tool. Dotyczy też trybu non-stream:
+   _chat_with_tools robi msg = {**message, "tool_calls": calls} (l. 1332),
+   gdzie calls to wyłącznie wywołania bramki.
+   README opisuje to jako zamierzone ("model ponownie ma dostęp do
+   narzędzi klienta w następnym kroku"), ale model nie dowie się, że jego
+   wywołanie zniknęło — grozi halucynacją wyniku albo zapętleniem.
+   Decyzja projektowa do podjęcia:
+   a) zostawić obecne zachowanie (szybkie, gubi cudze wywołania),
+   b) cudze wywołania zostawiać w historii bez wyniku tool,
+   c) gdy pojawi się cudze wywołanie — oddać strumień klientowi
+      (bramka nie wykonuje swoich w tym kroku). Bezpieczniejsze.
+
+2. [istotny] Nie-JSON-owe zdarzenie SSE w strumieniu -> 502 dla całości.
+   _buffered_chat_step robi json.loads(data) bez obsługi (l. 1064)
+   i łapie ValueError, zamieniając wszystko w 502 upstream_error.
+   Legalny (specyfikacja SSE) keepalive `data: ping` przed normalnymi
+   chunkami daje więc 502, mimo że strumień dało się dokończyć
+   (zmierzone). To samo dla innych nie-JSON-owych wartości data
+   (poza [DONE]).
+   Sugerowana poprawka: nie-JSON-owe data (poza [DONE]) pomijać przy
+   budowaniu wiadomości; bufor i tak zawiera je do odtworzenia klientowi.
+   Uwaga: json.JSONDecodeError jest podklasą ValueError, więc wystarcza
+   wąski try/except wokół json.loads, bez zmiany ogólnego 502.
+
+--------------------------------------------------------------------------------
+UWAGI MNIEJSZE / OBSERWACJE
+--------------------------------------------------------------------------------
+- tool_choice przy buforowanym streamie: ścieżka buforowana respektuje
+  tylko wykryte "none" (wtedy idzie prosto, bez buforowania — payload
+  zachowuje "none", zmierzone 1 call do backendu). Przy "required" albo
+  {"type":"function","function":{"name":"srv_ddg_search"}} wymuszenie
+  konkretnego narzędzia bramki idzie dalej w payloadzie bez przechwycenia
+  semantyki; bramka i tak wykona wywołanie, więc działa, ale wymuszenie
+  nazwy serwera nie jest jawnie obsługiwane. opencode tego nie używa.
+  Warto co najmniej udokumentować.
+- Delta tool_call bez pola index: składanie po index z fallbackiem na
+  pozycję w liście (enumerate) działa dla typowych backendów (zmierzone:
+  fragmentowane chunkowanie po 13-17 B, sklejanie nazwy i argumentów po
+  kawałku, brak id -> generowane UUID). Backend wysyłający wiele wywołań
+  naraz bez index sklejałby je w jedno; standard OpenAI tego nie dopuszcza,
+  ryzyko niskie.
+- _chat_sse_events: warunek BOM (buffer.tell() == 0) działa dla pierwszej
+  linii; linie są wcześniej sklejane przez _chat_sse_lines, więc BOM
+  podzielony na granicy chunków też jest obsługiwany. OK.
+- Kompletność strumienia: [DONE] bez finish_reason przechodzi (zmierzone
+  200); brak [DONE] i brak finish_reason -> ValueError -> 502 (ścieżka
+  test_incomplete_stream_does_not_run_tools). Sensowne.
+- event["error"] jako string: zwracane 502 z {"error": "boom"} (zmierzone) —
+  kształt odpowiedzi różny od dict-error, ale czytelny. OK.
+- usage-only chunk (stream_options.include_usage): po finish_reason jest
+  zachowany i odtwarzany klientowi bajt w bajt (zmierzone równość z wire).
+  OK. Usage PRZED finish też nie psuje kompletności.
+- Wielolinijkowe data: (dwa wiersze data: dla jednego zdarzenia) — parser
+  skleja je znakiem "\n" (zgodnie ze specyfikacją SSE) i json.loads działa;
+  odtworzony wire różni się składnią, ale semantyka JSON jest ta sama.
+  Zmierzone 200 z poprawnym odtworzeniem treści. OK.
+- _fetch_page: include_links=include_metadata — endpoint REST dostaje
+  linki i tytuł, narzędzie srv_web_fetch celowo bez (zgodne z poprzednim
+  zachowaniem; wcześniej endpoint wołał wykrywanie linków osobno).
+  Timeout endpointu /api/web_fetch teraz respektowany (było: to_thread
+  bez wait_for) — poprawa, jest test.
+- Refaktor _search_web/_fetch_page: czysty, endpointy i narzędzia zachowują
+  zachowanie (limit clampowany _safe_int, timeouty, komunikaty błędów).
+- Watcher rozłączenia: działa — zamknięcie upstreamu po http.disconnect
+  zmierzone (test ASGI w pakiecie + niezależny probe z natychmiastowym
+  disconnect). Przy braku narzędzi serwera / tool_choice none watcher nie
+  jest instalowany — rozłączenie wykrywa dopiero zapis do klienta
+  (ścieżka open_stream_response), akceptowalne.
+- Replay bufora: `with buffer` w generatorze zamyka plik po wyczerpaniu;
+  BackgroundTask(buffer.close) to drugi, bezpieczny close (zmierzone).
+  StreamResponse zwracany dopiero po pełnym buforowaniu kroku — klient
+  widzi odpowiedź z opóźnieniem do końca kroku (świadomy kompromis;
+  README to opisuje).
+- for_gateway dokleja content/reasoning do wiadomości asystenta wysyłanej
+  do backendu — treść modelu współistniejąca z gateway tool_call trafia
+  do historii (zmierzone). Sensowne.
+- _chat_with_tools non-stream: wybiera PIERWSZY choice z gateway calls
+  (wcześniej tylko choices[0]); choice bez message jest pomijany.
+  Zmierzony przypadek choices[1] z wywołaniem: działa (wcześniej
+  zwracano data wprost). Poprawa.
+- Błąd sieci przy aread() ciała 4xx/5xx w _buffered_chat_step: kod robi
+  `await response.aread()` a potem `_safe_json(response)` — przy zerwanym
+  połączeniu w trakcie odczytu poleci wyjątek httpx, przechwycony przez
+  ogólny except (httpx.HTTPError, ValueError) -> 502 upstream_error
+  zamiast oryginalnego statusu backendu. Rzadkie; ewentualny drobny fix:
+  objąć aread własnym try/except i przy błędzie zwrócić pusty error dict
+  z oryginalnym statusem.
+- SpooledTemporaryFile: przy replay=False ścieżka finally zamyka bufor;
+  przy replay=True zamyka go generator (`with buffer`) albo BackgroundTask.
+  Brak wycieku zaobserwowanego w testach.
+
+--------------------------------------------------------------------------------
+REKOMENDACJA
+--------------------------------------------------------------------------------
+Przed commitem naprawić pkt 2 (ignorowanie nie-JSON-owych data) — twardy
+błąd dla legalnych strumieni z keepalive. Pkt 1 to decyzja projektowa:
+zostawić odrzucanie cudzych wywołań (wariant a), zostawiać je w historii
+bez wyniku (b) albo oddawać strumień klientowi (c) — warto zdecydować
+świadomie i zaktualizować README zgodnie z wyborem. Pozostałe uwagi są
+niskiego ryzyka.
+
+--------------------------------------------------------------------------------
+WERYFIKACJA POPRAWEK SSE (pkt 2 z powyższego review)
+--------------------------------------------------------------------------------
+Data weryfikacji: 2026-12-13. Zakres: tylko poprawka pkt 2 (nie-JSON-owe
+zdarzenia SSE w _buffered_chat_step). Testy po poprawce: 128 passed
+(było 127; dodano param. wariant keepalive do istniejącego testu replay).
+
+Zmiana (web_gateway.py, ok. l. 1064-1068):
+    try:
+        event = json.loads(data)
+    except json.JSONDecodeError:
+        # Tekstowe keepalive pozostaje w buforze SSE.
+        continue
+Czyli: nieparsowalny JSON jest pomijany przy składaniu wiadomości,
+ale bajty zdarzenia zostają w buforze i są odtwarzane klientowi.
+
+Wyniki reprodukcji (osobny proces, mocki transportu httpx):
+1. `data: ping` przed chunkami (oryginalny bug) -> 200, ping zachowany
+   w replay.
+2. Keepalive między chunkami + gateway tool_call po nim -> 200,
+   2 żądania do backendu, poprawny (drugi) krok modelu.
+3. `data: {uszkodzony` (nieprawidłowy JSON, nie keepalive) -> 200,
+   wiadomość złożona poprawnie; uszkodzony fragment wraca do klienta
+   w replay. To świadomy kompromis: każda nieparsowalna wartość `data`
+   jest ignorowana przy składaniu (klient z własnym parserem SSE też
+   ją odrzuci/pominie) — spójne z obsługą pingu.
+4. `data: null` / `data: 42` (poprawny JSON, nie-obiekt) -> 502
+   "zdarzenie SSE nie zawiera obiektu JSON". Celowe: check
+   isinstance(event, dict) nadal działa po poprawce.
+5. Same keepalive'y, brak [DONE] i brak finish_reason -> 502
+   "niekompletny strumień SSE". Poprawnie: kompletność nadal wymuszana.
+6. Nieprawidłowy UTF-8 w `data` (bajty \xff\xfe) -> 200. Uwaga:
+   json.loads dla bytes wykrywa kodowanie; \xff\xfe to BOM UTF-16,
+   dekoduje do pustego stringa -> JSONDecodeError -> pominięte.
+   Pozostała luka: bajty niebędące poprawnym UTF-8/16/32 dadzą
+   UnicodeDecodeError (podklasa ValueError, NIE JSONDecodeError),
+   który poprawka nie łapie -> ogólny except -> 502. Praktycznie
+   backendy SSE/OpenAI wysyłają poprawny UTF-8, ryzyko niskie;
+   domknięcie: dopisać UnicodeDecodeError do excepta.
+
+Werdykt: pkt 2 naprawiony (keepalive i inne nie-JSON-owe `data` nie
+wywalają już żądania). Pozostają: (a) świadome akceptowanie uszkodzonego
+JSON-a mid-stream (pkt 3 powyżej) oraz (b) luka UnicodeDecodeError
+(pkt 6) — oba niskiego ryzyka. Pkt 1 (mieszane wywołania) bez zmian.
+
+--------------------------------------------------------------------------------
+WERYFIKACJA POPRAWEK SSE — iteracja 2 (selektywny zapis do bufora replay)
+--------------------------------------------------------------------------------
+Data weryfikacji: 2026-12-13. Testy po poprawce: 131 passed (było 128;
+test replay sparametryzowany: czysty strumień / tekstowy ping /
+komentarz SSE / uszkodzony JSON / uszkodzony UTF-8).
+
+Co zmieniło się względem iteracji 1:
+- _chat_sse_events nie zapisuje już bufora sama; zwraca (wire, data)
+  dla każdego zdarzenia SSE (wire = oryginalne linie zdarzenia).
+- _buffered_chat_step zapisuje do bufora SELEKTYWNIE:
+  * puste data (komentarze SSE ": ...", pola bez data) -> wire jak jest,
+  * [DONE] -> wire,
+  * poprawny JSON (dict) -> wire PRZED przetwarzaniem choices,
+  * nieparsowalny JSON / nieprawidłowy UTF-8 -> zdarzenie pomijane;
+    wyjątek: data == "ping" (po strip/lower) zapisywane jako komentarz
+    SSE ": ping\n\n" (omija parser JSON klienta),
+  * JSON nie-dict -> ValueError -> 502 (przed zapisem do bufora),
+  * event.error -> 502 (bufor porzucany).
+- Parsowanie: json.loads(data.decode("utf-8")) z except
+  (JSONDecodeError, UnicodeDecodeError) — luka z iteracji 1 pkt 6
+  domknięta: nieprawidłowy UTF-8 jest teraz pomijany, nie 502.
+- Flaga first_line zamiast buffer.tell()==0 przy zdejmowaniu BOM
+  (równoważne, czystsze).
+
+Wyniki reprodukcji (osobny proces, mocki transportu):
+1. Czysty strumień -> 200, replay bajt w bajt jak wire backendu.
+2. data: ping / PING / " ping " -> 200, w replay kanoniczne ": ping\n\n"
+   (normalizacja wielkości liter i spacji — zamierzona).
+3. Komentarz SSE ": keepalive" -> 200, zachowany w replay bez zmian.
+4. Inny tekstowy keepalive (data: heartbeat) -> 200, zdarzenie
+   POMINIĘTE w replay (nie jest to "ping"). Klienci SSE i tak ignorują
+   komentarze/nieznane dane, więc bez szkody; odnotowane jako świadome
+   zawężenie (poprzednia iteracja przepuszczała wszystko).
+5. Uszkodzony JSON (data: {uszkodzony) -> 200, zdarzenie pominięte
+   w replay (poprawa względem iteracji 1, która odtwarzała go klientowi).
+6. Nieprawidłowy UTF-8 (\xff) w danych -> 200, zdarzenie pominięte
+   (domknięcie luki UnicodeDecodeError z iteracji 1).
+7. [DONE] bez kończącej pustej linii (EOF) -> 200, tail-generator
+   dopisuje zakończenie zdarzenia; replay kompletny.
+8. Pola id:/event: przed data: -> zachowane w replay bez zmian.
+9. Wielolinijkowe data: (JSON złożony z 2 wierszy data:) -> 200,
+   wire zachowany linia po linii, wiadomość złożona poprawnie.
+10. data: 42 / null (poprawny JSON, nie-obiekt) -> 502 (bez zmian).
+11. Same pingi, brak [DONE]/finish_reason -> 502 niekompletny strumień.
+12. CRLF: ping i cały strumień w CRLF -> 200; ping kanonizowany do
+    ": ping\n\n", reszta wire z oryginalnymi zakończeniami linii
+    poprawnie odtworzona.
+13. data: (pusta wartość) -> 200, zachowane w replay.
+
+Werdykt: iteracja 2 poprawna i lepsza od iteracji 1 — replay nie zawiera
+już uszkodzonych zdarzeń, które klient mógłby potknąć; integralność
+wire dla zdarzeń poprawnych zachowana. Bez zmian pozostają z poprzednich
+sekcji: pkt 1 (mieszane wywołania bramka+klient — decyzja projektowa)
+oraz drobna uwaga o nieobjętym aread() przy błędzie sieci na 4xx/5xx.

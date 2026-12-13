@@ -893,6 +893,15 @@ def _upstream_error(exc: Exception, base_url: str) -> JSONResponse:
     }})
 
 
+def _interrupted_error_body(status: int, url: str, exc: httpx.HTTPError) -> JSONResponse:
+    log.warning("przerwany odczyt treści odpowiedzi HTTP %d z backendu '%s': %s", status, url, exc)
+    return JSONResponse(status_code=status, content={"error": {
+        "code": status,
+        "type": "backend_error",
+        "message": f"Backend zwrócił HTTP {status}. Odczyt treści odpowiedzi został przerwany.",
+    }})
+
+
 def _gen_timeout() -> httpx.Timeout:
     """Timeout dla żądań generowania (LLM).
 
@@ -923,9 +932,13 @@ async def open_stream_response(url: str, payload: dict):
         return _upstream_error(exc, url)
 
     if resp.status_code >= 400:
-        body = await resp.aread()
-        await resp.aclose()
-        await client.aclose()
+        try:
+            body = await resp.aread()
+        except httpx.HTTPError as exc:
+            return _interrupted_error_body(resp.status_code, url, exc)
+        finally:
+            await resp.aclose()
+            await client.aclose()
         try:
             content = json.loads(body)
         except Exception:
@@ -1122,7 +1135,10 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
     try:
         async with client.stream("POST", url, json=payload, timeout=_gen_timeout()) as response:
             if response.status_code >= 400:
-                await response.aread()
+                try:
+                    await response.aread()
+                except httpx.HTTPError as exc:
+                    return _interrupted_error_body(response.status_code, url, exc)
                 return JSONResponse(status_code=response.status_code, content=_safe_json(response))
             active_stream = (client, response)
             _active_streams.add(active_stream)

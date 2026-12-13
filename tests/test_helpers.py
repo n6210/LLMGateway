@@ -929,6 +929,36 @@ def test_buffered_chat_stream_preserves_upstream_http_status(wg, monkeypatch, se
     assert response.json() == error
 
 
+@pytest.mark.parametrize("buffered", [False, True], ids=["direct", "buffered"])
+@pytest.mark.parametrize(("status", "read_error"), [(429, "ReadError"), (503, "ReadTimeout")])
+def test_chat_stream_preserves_http_status_when_error_body_is_interrupted(
+    wg, monkeypatch, buffered, status, read_error,
+):
+    import httpx
+
+    class InterruptedErrorBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'{"error":'
+            raise getattr(httpx, read_error)("Treść odpowiedzi została przerwana")
+
+        async def aclose(self):
+            self.closed = True
+
+    body = InterruptedErrorBody()
+    monkeypatch.setitem(wg.CFG, "search", {"enabled": buffered})
+    _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(status, stream=body))
+
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={"model": "mock/m", "stream": True})
+
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == status
+    assert response.json()["error"]["message"]
+    assert body.closed
+
+
 def test_incomplete_stream_does_not_run_tools(wg, monkeypatch, search_chat):
     import httpx
 

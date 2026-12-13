@@ -986,6 +986,7 @@ def _chat_tool_routing(
     gateway_step = None
     has_client_calls = False
     client_indices: dict[int, dict[int, int]] = {}
+    gateway_only_choices: list[int] = []
     for choice_index, calls in sorted(tool_calls_by_choice.items()):
         owned = []
         visible = {}
@@ -997,11 +998,19 @@ def _chat_tool_routing(
                 visible[index] = len(visible)
         if visible:
             has_client_calls = True
+        elif owned:
+            gateway_only_choices.append(choice_index)
         if owned and gateway_step is None:
             gateway_step = (choice_index, owned)
         if len(visible) != len(calls):
             client_indices[choice_index] = visible
     if has_client_calls:
+        if gateway_only_choices:
+            log.warning(
+                "Pominięto wywołania narzędzi bramki w alternatywach %s, "
+                "model zwrócił też wywołania klienta w innych alternatywach",
+                gateway_only_choices,
+            )
         return None, client_indices
     if gateway_step is None and client_indices:
         raise ValueError("backend zwrócił wyłącznie nieznane wywołania narzędzi")

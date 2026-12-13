@@ -871,6 +871,73 @@ def test_mixed_chat_calls_return_client_tools_then_allow_gateway_step(wg, monkey
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("first_tool", "should_warn"), [
+    ("srv_ddg_search", True),
+    ("undeclared_tool", False),
+])
+def test_chat_multiple_choices_logs_only_skipped_gateway_alternatives(
+    wg, monkeypatch, caplog, search_chat, stream, first_tool, should_warn,
+):
+    import httpx
+
+    client_call = {"id": "local", "type": "function", "function": {"name": "local_tool", "arguments": "{}"}}
+    calls = [
+        {"id": "hidden", "type": "function", "function": {"name": first_tool, "arguments": "{}"}},
+        client_call,
+    ]
+
+    async def unexpected_tool(*args):
+        pytest.fail("Krok z wywołaniem klienta nie powinien uruchamiać narzędzi bramki")
+
+    def handler(req):
+        assert json.loads(req.content)["n"] == 2
+        if stream:
+            choices = [
+                {"index": i, "delta": {"role": "assistant", "tool_calls": [{**call, "index": 0}]},
+                 "finish_reason": "tool_calls"}
+                for i, call in enumerate(calls)
+            ]
+            return httpx.Response(200, text=_chat_sse({"choices": choices}))
+        choices = [
+            {"index": i, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+             "finish_reason": "tool_calls"}
+            for i, call in enumerate(calls)
+        ]
+        return httpx.Response(200, json={"choices": choices})
+
+    monkeypatch.setattr(wg, "run_gateway_tool", unexpected_tool)
+    _with_mock_httpx(wg, monkeypatch, handler)
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": stream, "n": 2,
+            "tools": [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}],
+        })
+
+    assert response.status_code == 200
+    if stream:
+        assert response.text.endswith("data: [DONE]\n\n")
+        first_event = next(line for line in response.text.splitlines() if line.startswith("data: {"))
+        first, second = json.loads(first_event[6:])["choices"]
+        assert first["delta"] == {"role": "assistant"}
+        visible_calls = [{**client_call, "index": 0}]
+        assert second["delta"]["tool_calls"] == visible_calls
+    else:
+        first, second = response.json()["choices"]
+        assert first["message"] == {"role": "assistant", "content": None}
+        assert second["message"]["tool_calls"] == [client_call]
+    assert (first["index"], first["finish_reason"]) == (0, "stop")
+    assert (second["index"], second["finish_reason"]) == (1, "tool_calls")
+
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == wg.log.name and record.getMessage().startswith("Pominięto wywołania narzędzi bramki")
+    ]
+    assert len(warnings) == int(should_warn)
+    if should_warn:
+        assert "alternatywach [0]" in warnings[0]
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("with_gateway_tool", [False, True])
 def test_unknown_chat_tool_is_not_routed_to_client(wg, monkeypatch, search_chat, stream, with_gateway_tool):
     import httpx

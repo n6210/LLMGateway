@@ -325,6 +325,13 @@ klienta model może ponownie zgłosić narzędzia bramy. Reguła obowiązuje dla
 i zwykłych odpowiedzi JSON. Brama rozpoznaje narzędzia klienta po definicjach
 w jego żądaniu. W pętli bramy krok z samymi nieznanymi wywołaniami zwraca `502`.
 
+Przy `n > 1` reguła dotyczy wszystkich alternatyw zwróconych przez backend.
+Gdy jedna alternatywa zawiera wywołanie klienta, a inna wyłącznie wywołania
+bramy, brama pomija swoje wywołania i loguje indeksy takich alternatyw.
+Alternatywa bez treści może wtedy wrócić jako puste `stop`. Klient, który
+odczytuje tylko pierwszą alternatywę i korzysta z narzędzi, powinien używać
+`n: 1`.
+
 Przykład użycia bez klienta:
 
 ```bash

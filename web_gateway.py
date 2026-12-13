@@ -1147,7 +1147,8 @@ async def _replay_chat_stream(buffer, client_indices):
                 yield chunk
             return
         async for wire, data in _chat_sse_events(chunks):
-            if data.strip() and data.strip() != b"[DONE]":
+            data = data.strip()
+            if data and data != b"[DONE]":
                 wire = _hide_gateway_sse_calls(wire, data, client_indices)
             yield wire
 

@@ -702,6 +702,32 @@ def test_stream_with_search_available_replays_single_generation(
     assert calls[0]["tools"][0]["function"]["name"] == "srv_ddg_search"
 
 
+@pytest.mark.parametrize("padding", [b"\x0c", b"\x0b"], ids=["form-feed", "vertical-tab"])
+def test_filtered_sse_replay_accepts_the_same_padding_as_buffering(wg, monkeypatch, search_chat, padding):
+    import httpx
+
+    client_call = {"index": 1, "id": "local", "type": "function",
+                   "function": {"name": "local_tool", "arguments": "{}"}}
+    event = _chat_event({"tool_calls": [
+        {"index": 0, "id": "hidden", "function": {"name": "srv_ddg_search", "arguments": "{}"}},
+        client_call,
+    ]}, "tool_calls")
+    wire = b"id: mixed-step\ndata: " + padding + json.dumps(event).encode() + padding + b"\n\ndata: [DONE]\n\n"
+    _with_mock_httpx(wg, monkeypatch, lambda req: httpx.Response(200, content=wire))
+
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "mock/m", "messages": [], "stream": True,
+            "tools": [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}],
+        })
+
+    assert response.status_code == 200
+    assert response.content.startswith(b"id: mixed-step\n")
+    assert response.content.endswith(b"data: [DONE]\n\n")
+    data = response.content.split(b"\n")[1].removeprefix(b"data: ")
+    assert json.loads(data)["choices"][0]["delta"]["tool_calls"] == [{**client_call, "index": 0}]
+
+
 def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat):
     import httpx
 

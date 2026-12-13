@@ -1,6 +1,6 @@
 # LLMProxy — bramka OpenAI/Ollama dla llama.cpp i Ollama
 
-**Wersja: 1.3.5** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway)
+**Wersja: 1.3.6** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway)
 
 Jedno API, wielu backendów. Bramka (FastAPI) agreguje serwery **llama.cpp** i **Ollama**
 pod jeden adres i wystawia je jako:
@@ -48,7 +48,7 @@ konfigurowalne, więc można spinąć dowolną liczbę serwerów tego samego typ
 | `/v1/chat/completions` | POST | OpenAI | Chat z automatycznym tool loopem (stream i non-stream) |
 | `/api/web_search` | POST | Ollama-compatible | Wyszukiwanie sieciowe (DDG) |
 | `/api/web_fetch` | POST | Ollama-compatible | Pobranie i ekstrakcja treści strony |
-| `/version` | GET | JSON | Wersja bramki: `{"version": "1.3.5", "name": "LLMGateway"}` |
+| `/version` | GET | JSON | Wersja bramki: `{"version": "1.3.6", "name": "LLMGateway"}` |
 
 ### `/api/tags` — wymagane metadane
 
@@ -310,18 +310,20 @@ backends:
 1. Klient (np. opencode) wysyła `tools` w żądaniu OpenAI.
 2. Brama scala narzędzia klienta z własnymi (`srv_ddg_search`, `srv_web_fetch`) i
    MCP (`srv_<serwer>_*`), duplikaty pominięte.
-3. Żądanie leci do backendu; jeśli model zwraca `tool_calls` wskazujące
-   narzędia bramy, brama wykonuje je, dokłada wiadomości `role: "tool"`
-   z wynikami i ponownie wysyła — maksymalnie `max_tool_iterations` kroków.
+3. Gdy wszystkie wywołania w kroku należą do bramy, brama wykonuje je,
+   dokłada wiadomości `role: "tool"` z wynikami i ponawia żądanie.
+   Limit pętli określa `max_tool_iterations`.
 4. W trybie strumieniowania brama wysyła jedno żądanie `stream: true` na krok
    modelu. Jeśli musi rozpoznać wywołania własnych narzędzi, buforuje zdarzenia
    do końca kroku. Krok bez takich wywołań trafia do klienta jako SSE z tego
    samego żądania. Przy braku dołączonych narzędzi bramy lub z
    `tool_choice: "none"` strumień trafia do klienta na bieżąco.
 
-Jeśli w jednym kroku model wywoła narzędzia bramy i klienta, brama dołącza
-do historii tylko wykonane przez siebie wywołania i ich wyniki. W następnym
-kroku model ponownie ma dostęp do narzędzi klienta.
+W kroku mieszanym brama zwraca klientowi jego wywołania z oryginalnymi
+identyfikatorami, a własne wywołania z tego kroku pomija. Po otrzymaniu wyników
+klienta model może ponownie zgłosić narzędzia bramy. Reguła obowiązuje dla SSE
+i zwykłych odpowiedzi JSON. Brama rozpoznaje narzędzia klienta po definicjach
+w jego żądaniu. W pętli bramy krok z samymi nieznanymi wywołaniami zwraca `502`.
 
 Przykład użycia bez klienta:
 

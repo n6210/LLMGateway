@@ -702,8 +702,7 @@ def test_stream_with_search_available_replays_single_generation(
     assert calls[0]["tools"][0]["function"]["name"] == "srv_ddg_search"
 
 
-@pytest.mark.parametrize("with_client_tool", [False, True])
-def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat, with_client_tool):
+def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat):
     import httpx
 
     class FragmentedStream(httpx.AsyncByteStream):
@@ -716,18 +715,12 @@ def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat, wit
     first_calls = [
         {"index": 0, "id": "search-1", "function": {"name": "srv_ddg_", "arguments": '{"query":"ż'}},
     ]
-    if with_client_tool:
-        first_calls.append({"index": 1, "id": "client-1", "function": {"name": "local_tool", "arguments": "{}"}})
     wire_data = _chat_sse(
         _chat_event({"content": "wewnętrzny krok", "tool_calls": first_calls}),
         _chat_event({"tool_calls": [{"index": 0, "function": {"name": "search", "arguments": 'ółw"}'}}]}),
         _chat_event({}, "tool_calls"),
     ).replace("\n", "\r\n").encode()
     end = _chat_sse(_chat_event({"content": "Wynik"}, "stop"))
-    if with_client_tool:
-        end = _chat_sse(_chat_event({"tool_calls": [
-            {"index": 0, "id": "client-2", "function": {"name": "local_tool", "arguments": "{}"}},
-        ]}, "tool_calls"))
 
     async def search(query, limit):
         searches.append((query, limit))
@@ -742,8 +735,6 @@ def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat, wit
     monkeypatch.setattr(wg, "_search_web", search)
     _with_mock_httpx(wg, monkeypatch, handler)
     payload = {"model": "mock/m", "messages": [{"role": "user", "content": "Poszukaj żółwi"}], "stream": True}
-    if with_client_tool:
-        payload["tools"] = [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}]
     with _client() as client:
         response = client.post("/v1/chat/completions", json=payload)
 
@@ -755,6 +746,175 @@ def test_stream_tool_calls_use_next_model_step(wg, monkeypatch, search_chat, wit
     assert [call["id"] for call in assistant["tool_calls"]] == ["search-1"]
     assert result["tool_call_id"] == "search-1"
     assert json.loads(result["content"])[0]["title"] == "Artykuł"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_chat_calls_return_client_tools_then_allow_gateway_step(wg, monkeypatch, search_chat, stream):
+    import httpx
+
+    def call(call_id, name, arguments):
+        return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+    client_calls = [
+        call("client-1", "local_tool", '{"item":1}'),
+        call("client-2", "local_tool", '{"item":2}'),
+    ]
+    unknown = call("unknown-1", "undeclared_tool", "{}")
+    mixed_calls = [call("gateway-old", "srv_ddg_search", '{"query":"odrzucone"}'), *client_calls, unknown]
+    gateway_only = call("gateway-alternative", "srv_ddg_search", '{"query":"alternatywa"}')
+    renewed_calls = [
+        call("gateway-new-1", "srv_ddg_search", '{"query":"nowe"}'),
+        call("gateway-new-2", "srv_ddg_search", '{"query":"dodatkowe"}'),
+    ]
+    usage = {"completion_tokens": 10}
+    requests = []
+    search_queries = []
+
+    async def search(query, limit):
+        search_queries.append(query)
+        return [{"title": query}]
+
+    def handler(req):
+        requests.append(json.loads(req.content))
+        if len(requests) == 1:
+            if stream:
+                # Pierwsza delta zawiera wszystkie identyfikatory, kolejne
+                # odwołują się już tylko do indeksów i dopisują argumenty.
+                fragments = [{**tool, "index": i, "function": {
+                    **tool["function"], "arguments": tool["function"]["arguments"][:-1],
+                }} for i, tool in enumerate(mixed_calls)]
+                first = _chat_event({"role": "assistant", "tool_calls": fragments})
+                first["choices"].append({"index": 1, "delta": {"tool_calls": [
+                    {**gateway_only, "index": 0},
+                ]}, "finish_reason": "tool_calls"})
+                tail = {"tool_calls": [
+                    {"index": i, "function": {"arguments": "}"}} for i in range(len(mixed_calls))
+                ]}
+                wire = "id: mixed-step\n" + _chat_sse(
+                    first, _chat_event(tail, "tool_calls"), {"choices": [], "usage": usage}
+                )
+                return httpx.Response(200, text=wire)
+            return httpx.Response(200, json={"usage": usage, "choices": [
+                {"index": i, "message": {"role": "assistant", "tool_calls": tools},
+                 "finish_reason": "tool_calls"}
+                for i, tools in enumerate([mixed_calls, [gateway_only]])
+            ]})
+        if len(requests) == 2:
+            assert [m["tool_call_id"] for m in requests[1]["messages"] if m["role"] == "tool"] == [
+                tool["id"] for tool in client_calls
+            ]
+            if stream:
+                delta = {"tool_calls": [{**tool, "index": i} for i, tool in enumerate(renewed_calls)]}
+                return httpx.Response(200, text=_chat_sse(_chat_event(delta, "tool_calls")))
+            return httpx.Response(200, json={"choices": [{"message": {
+                "role": "assistant", "tool_calls": renewed_calls,
+            }, "finish_reason": "tool_calls"}]})
+        if stream:
+            return httpx.Response(200, text=_chat_sse(_chat_event({"content": "Gotowe"}, "stop")))
+        return httpx.Response(200, json={"choices": [{"message": {
+            "role": "assistant", "content": "Gotowe",
+        }, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(wg, "_search_web", search)
+    _with_mock_httpx(wg, monkeypatch, handler)
+    payload = {
+        "model": "mock/m", "messages": [{"role": "user", "content": "Znajdź i otwórz"}], "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "local_tool", "parameters": {}}}],
+    }
+    with _client() as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        assert first.status_code == 200
+        assert search_queries == []
+        assert len(requests) == 1
+        assert "gateway-old" not in first.text and "gateway-alternative" not in first.text
+        assert "unknown-1" not in first.text
+        if stream:
+            assert first.text.startswith("id: mixed-step\n")
+            assert first.text.endswith("data: [DONE]\n\n")
+            first_delta, followup, counts = [
+                json.loads(line[6:]) for line in first.text.splitlines()
+                if line.startswith("data: {")
+            ]
+            kept = first_delta["choices"][0]["delta"]["tool_calls"]
+            remainder = followup["choices"][0]["delta"]["tool_calls"]
+            assert [tool["index"] for tool in kept] == [0, 1]
+            assert [tool["index"] for tool in remainder] == [0, 1]
+            reconstructed = []
+            for part, tail in zip(kept, remainder, strict=True):
+                tool = {key: value for key, value in part.items() if key != "index"}
+                tool["function"]["arguments"] += tail["function"]["arguments"]
+                reconstructed.append(tool)
+            assert reconstructed == client_calls
+            assert followup["choices"][0]["finish_reason"] == "tool_calls"
+            assert first_delta["choices"][1] == {"index": 1, "delta": {}, "finish_reason": "stop"}
+            assert counts["usage"] == usage
+        else:
+            mixed, redacted = first.json()["choices"]
+            assert mixed["message"]["tool_calls"] == client_calls
+            assert mixed["finish_reason"] == "tool_calls"
+            assert redacted == {"index": 1, "message": {"role": "assistant"}, "finish_reason": "stop"}
+            assert first.json()["usage"] == usage
+
+        payload["messages"] += [
+            {"role": "assistant", "tool_calls": client_calls},
+            *[{"role": "tool", "tool_call_id": tool["id"], "content": "wynik klienta"} for tool in client_calls],
+        ]
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert second.status_code == 200
+    assert "Gotowe" in second.text
+    assert search_queries == ["nowe", "dodatkowe"]
+    assert [req["stream"] for req in requests] == [stream, stream, stream]
+    assert [m["tool_call_id"] for m in requests[2]["messages"] if m["role"] == "tool"] == [
+        "client-1", "client-2", "gateway-new-1", "gateway-new-2",
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("with_gateway_tool", [False, True])
+def test_unknown_chat_tool_is_not_routed_to_client(wg, monkeypatch, search_chat, stream, with_gateway_tool):
+    import httpx
+
+    calls = [{"id": "unknown", "type": "function", "function": {"name": "undeclared_tool", "arguments": "{}"}}]
+    if with_gateway_tool:
+        calls.append({"id": "search", "type": "function",
+                      "function": {"name": "srv_ddg_search", "arguments": '{"query":"Python"}'}})
+    requests = []
+    searches = []
+
+    async def search(query, limit):
+        searches.append(query)
+        return []
+
+    def handler(req):
+        requests.append(json.loads(req.content))
+        if len(requests) == 1:
+            if stream:
+                delta = {"tool_calls": [{**call, "index": i} for i, call in enumerate(calls)]}
+                return httpx.Response(200, text=_chat_sse(_chat_event(delta, "tool_calls")))
+            return httpx.Response(200, json={"choices": [{
+                "message": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls",
+            }]})
+        if stream:
+            return httpx.Response(200, text=_chat_sse(_chat_event({"content": "Gotowe"}, "stop")))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "Gotowe"}}]})
+
+    monkeypatch.setattr(wg, "_search_web", search)
+    _with_mock_httpx(wg, monkeypatch, handler)
+    with _client() as client:
+        response = client.post("/v1/chat/completions", json={"model": "mock/m", "messages": [], "stream": stream})
+
+    assert "undeclared_tool" not in response.text
+    if with_gateway_tool:
+        assert response.status_code == 200 and "Gotowe" in response.text
+        assert searches == ["Python"]
+        assistant, result = requests[1]["messages"]
+        assert [tc["id"] for tc in assistant["tool_calls"]] == ["search"]
+        assert result["tool_call_id"] == "search"
+    else:
+        assert response.status_code == 502
+        assert not searches
+        assert len(requests) == 1
 
 
 @pytest.mark.parametrize("status", [400, 503])

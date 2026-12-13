@@ -32,7 +32,7 @@ from mcp.client.streamable_http import streamable_http_client
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
 
-__version__ = "1.3.5"
+__version__ = "1.3.6"
 
 def _resolve_config_path() -> Path:
     """Ścieżka configu: jawny `GATEWAY_CONFIG`, inaczej `config.yaml` obok
@@ -950,6 +950,40 @@ async def open_stream_response(url: str, payload: dict):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+def _chat_index(item: dict, fallback: int) -> int:
+    index = item.get("index")
+    return index if isinstance(index, int) else fallback
+
+
+def _chat_tool_routing(
+    tool_calls_by_choice: dict[int, dict[int, dict]], gateway_names: set[str], client_names: set[str],
+) -> tuple[tuple[int, list[dict]] | None, dict[int, dict[int, int]]]:
+    """Wybiera krok bramki albo indeksy wywołań widocznych dla klienta."""
+    gateway_step = None
+    has_client_calls = False
+    client_indices: dict[int, dict[int, int]] = {}
+    for choice_index, calls in sorted(tool_calls_by_choice.items()):
+        owned = []
+        visible = {}
+        for index, call in sorted(calls.items()):
+            name = _tool_fn_name(call)
+            if name in gateway_names:
+                owned.append(call)
+            elif name in client_names:
+                visible[index] = len(visible)
+        if visible:
+            has_client_calls = True
+        if owned and gateway_step is None:
+            gateway_step = (choice_index, owned)
+        if len(visible) != len(calls):
+            client_indices[choice_index] = visible
+    if has_client_calls:
+        return None, client_indices
+    if gateway_step is None and client_indices:
+        raise ValueError("backend zwrócił wyłącznie nieznane wywołania narzędzi")
+    return gateway_step, {}
+
+
 class _StreamedChatMessage:
     """Składa wiadomość asystenta z delt jednej odpowiedzi modelu."""
 
@@ -965,9 +999,7 @@ class _StreamedChatMessage:
                 self.text.setdefault(field, []).append(part)
 
         for position, part in enumerate(_as_list_of_dicts(delta.get("tool_calls"))):
-            index = part.get("index")
-            if not isinstance(index, int):
-                index = position
+            index = _chat_index(part, position)
             call = self.calls.setdefault(index, {"type": "function", "function": {}})
             if isinstance(part.get("id"), str) and part["id"]:
                 call["id"] = part["id"]
@@ -983,20 +1015,17 @@ class _StreamedChatMessage:
             elif isinstance(arguments, str) and not isinstance(target.get("arguments"), dict):
                 target["arguments"] = target.get("arguments", "") + arguments
 
-    def for_gateway(self, names: set[str]) -> dict | None:
-        calls = [call for _, call in sorted(self.calls.items()) if _tool_fn_name(call) in names]
-        if not calls:
-            return None
+    def as_message(self, calls: list[dict]) -> dict:
         message = {"role": "assistant", "content": None, "tool_calls": calls}
         message.update({field: "".join(parts) for field, parts in self.text.items()})
         return message
 
 
-async def _chat_sse_lines(response):
+async def _chat_sse_lines(chunks):
     """SSE rozdziela wiersze po LF, CRLF lub CR, także na granicy fragmentów."""
     pending = bytearray()
     trailing_cr = False
-    async for chunk in response.aiter_bytes():
+    async for chunk in chunks:
         if not chunk:
             continue
         if trailing_cr:
@@ -1013,12 +1042,12 @@ async def _chat_sse_lines(response):
         yield bytes(pending)
 
 
-async def _chat_sse_events(response):
+async def _chat_sse_events(chunks):
     """Zwraca całe zdarzenie SSE i sklejone wiersze data."""
     first_line = True
     lines: list[bytes] = []
     data: list[bytes] = []
-    async for line in _chat_sse_lines(response):
+    async for line in _chat_sse_lines(chunks):
         if first_line:
             line = line.removeprefix(b"\xef\xbb\xbf")
             first_line = False
@@ -1036,14 +1065,55 @@ async def _chat_sse_events(response):
         yield b"\n".join(lines) + ending, b"\n".join(data)
 
 
-async def _replay_chat_stream(buffer):
+def _hide_gateway_sse_calls(wire: bytes, data: bytes, client_indices: dict[int, dict[int, int]]) -> bytes:
+    event = json.loads(data)
+    changed = False
+    for position, choice in enumerate(_as_list_of_dicts(event.get("choices"))):
+        indices = client_indices.get(_chat_index(choice, position))
+        if indices is None:
+            continue
+        if not indices and choice.get("finish_reason") == "tool_calls":
+            choice["finish_reason"] = "stop"
+            changed = True
+        delta = choice.get("delta")
+        if not isinstance(delta, dict) or "tool_calls" not in delta:
+            continue
+        fragments = []
+        for i, fragment in enumerate(_as_list_of_dicts(delta.pop("tool_calls"))):
+            index = _chat_index(fragment, i)
+            if index in indices:
+                fragments.append({**fragment, "index": indices[index]})
+        if fragments:
+            delta["tool_calls"] = fragments
+        changed = True
+    if not changed:
+        return wire
+    # Zachowaj id, event, retry i komentarze SSE, wymieniając tylko pole data.
+    fields = [line for line in wire.split(b"\n") if line and line.partition(b":")[0] != b"data"]
+    fields.append(b"data: " + json.dumps(event, separators=(",", ":")).encode())
+    return b"\n".join(fields) + b"\n\n"
+
+
+async def _chat_buffer_chunks(buffer):
+    while chunk := buffer.read(64 * 1024):
+        yield chunk
+
+
+async def _replay_chat_stream(buffer, client_indices):
     with buffer:
         buffer.seek(0)
-        while chunk := buffer.read(64 * 1024):
-            yield chunk
+        chunks = _chat_buffer_chunks(buffer)
+        if not client_indices:
+            async for chunk in chunks:
+                yield chunk
+            return
+        async for wire, data in _chat_sse_events(chunks):
+            if data.strip() and data.strip() != b"[DONE]":
+                wire = _hide_gateway_sse_calls(wire, data, client_indices)
+            yield wire
 
 
-async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: set[str]):
+async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: set[str], client_names: set[str]):
     # Duże odpowiedzi przenosimy do pliku tymczasowego. Po podjęciu decyzji
     # odtwarzamy końcowe SSE albo odrzucamy zdarzenia kroku wewnętrznego.
     buffer = SpooledTemporaryFile(max_size=1024 * 1024)
@@ -1058,7 +1128,7 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
             _active_streams.add(active_stream)
             try:
                 done = False
-                async for wire, data in _chat_sse_events(response):
+                async for wire, data in _chat_sse_events(response.aiter_bytes()):
                     data = data.strip()
                     if not data:
                         buffer.write(wire)
@@ -1080,8 +1150,7 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
                         return JSONResponse(status_code=502, content={"error": event["error"]})
                     buffer.write(wire)
                     for position, choice in enumerate(_as_list_of_dicts(event.get("choices"))):
-                        index = choice.get("index")
-                        index = index if isinstance(index, int) else position
+                        index = _chat_index(choice, position)
                         message = choices[index]
                         delta = choice.get("delta")
                         if isinstance(delta, dict):
@@ -1092,12 +1161,15 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
                     raise ValueError("niekompletny strumień SSE")
             finally:
                 _active_streams.discard(active_stream)
-        for _, choice in sorted(choices.items()):
-            message = choice.for_gateway(gateway_names)
-            if message is not None:
-                return message
+        gateway_step, client_indices = _chat_tool_routing(
+            {index: choice.calls for index, choice in choices.items()}, gateway_names, client_names
+        )
+        if gateway_step is not None:
+            choice_index, calls = gateway_step
+            return choices[choice_index].as_message(calls)
         result = StreamingResponse(
-            _replay_chat_stream(buffer), media_type="text/event-stream", background=BackgroundTask(buffer.close)
+            _replay_chat_stream(buffer, client_indices), media_type="text/event-stream",
+            background=BackgroundTask(buffer.close),
         )
         replay = True
         return result
@@ -1281,8 +1353,8 @@ async def chat_completions(request: Request):
     # podobnie jak Ollama. Nie tłumaczymy na `think`.
 
     client_tools = [t for t in _as_list_of_dicts(body.get("tools")) if _tool_fn_name(t)]
-    existing_names = {_tool_fn_name(t) for t in client_tools}
-    injected_tools = [t for t in gateway_tools if t["function"]["name"] not in existing_names]
+    client_tool_names = {_tool_fn_name(t) for t in client_tools}
+    injected_tools = [t for t in gateway_tools if t["function"]["name"] not in client_tool_names]
     gateway_tool_names = {t["function"]["name"] for t in injected_tools}
     messages = _as_list_of_dicts(body.get("messages"))
     payload = {**body, "model": target_model, "messages": messages,
@@ -1291,7 +1363,7 @@ async def chat_completions(request: Request):
     if want_stream and (not gateway_tool_names or body.get("tool_choice") == "none"):
         return await open_stream_response(chat_url, payload)
     if not want_stream:
-        return await _chat_with_tools(chat_url, payload, gateway_tool_names, max_iter)
+        return await _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter)
 
     # Przed odesłaniem nagłówków SSE StreamingResponse nie nasłuchuje jeszcze
     # rozłączenia. Przerwij w tym czasie generację i zamknij upstream.
@@ -1300,7 +1372,9 @@ async def chat_completions(request: Request):
             pass
         generation.cancel()
 
-    generation = asyncio.create_task(_chat_with_tools(chat_url, payload, gateway_tool_names, max_iter))
+    generation = asyncio.create_task(
+        _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter)
+    )
     disconnect = asyncio.create_task(cancel_on_disconnect(generation))
     try:
         return await generation
@@ -1314,42 +1388,60 @@ async def chat_completions(request: Request):
             await disconnect
 
 
-async def _chat_with_tools(chat_url: str, payload: dict, gateway_tool_names: set[str], max_iter: int):
+async def _json_chat_step(client, url: str, payload: dict, gateway_names: set[str], client_names: set[str]):
+    try:
+        response = await client.post(url, json=payload, timeout=_gen_timeout())
+    except httpx.HTTPError as exc:
+        return _upstream_error(exc, url)
+    data = _safe_json(response)
+    if response.status_code >= 400:
+        return JSONResponse(content=data, status_code=response.status_code)
+    error = data.get("error")
+    if isinstance(error, dict) and error.get("type") == "backend_error":
+        return JSONResponse(status_code=502, content=data)
+    if not gateway_names:
+        return JSONResponse(content=data)
+
+    choices = {_chat_index(choice, i): choice for i, choice in enumerate(_as_list_of_dicts(data.get("choices")))}
+    messages = {index: choice["message"] for index, choice in choices.items()
+                if isinstance(choice.get("message"), dict)}
+    calls = {index: dict(enumerate(_as_list_of_dicts(message.get("tool_calls"))))
+             for index, message in messages.items()}
+    try:
+        gateway_step, client_indices = _chat_tool_routing(calls, gateway_names, client_names)
+    except ValueError as exc:
+        return _upstream_error(exc, url)
+    if gateway_step is not None:
+        choice_index, owned = gateway_step
+        return {**messages[choice_index], "tool_calls": owned}
+
+    for index, visible in client_indices.items():
+        message = messages[index]
+        if visible:
+            message["tool_calls"] = [calls[index][i] for i in visible]
+        else:
+            message.pop("tool_calls", None)
+            if choices[index].get("finish_reason") == "tool_calls":
+                choices[index]["finish_reason"] = "stop"
+    return JSONResponse(content=data)
+
+
+async def _chat_with_tools(
+    chat_url: str, payload: dict, gateway_names: set[str], client_names: set[str], max_iter: int,
+):
     messages = payload["messages"]
     async with httpx.AsyncClient() as client:
         for step in range(1, max_iter + 1):
             if payload["stream"]:
-                outcome = await _buffered_chat_step(client, chat_url, payload, gateway_tool_names)
-                if not isinstance(outcome, dict):
-                    return outcome
-                msg = outcome
+                outcome = await _buffered_chat_step(client, chat_url, payload, gateway_names, client_names)
             else:
-                try:
-                    resp = await client.post(chat_url, json=payload, timeout=_gen_timeout())
-                except httpx.HTTPError as exc:
-                    return _upstream_error(exc, chat_url)
-                data = _safe_json(resp)
-                if resp.status_code >= 400:
-                    return JSONResponse(content=data, status_code=resp.status_code)
-                err = data.get("error")
-                if isinstance(err, dict) and err.get("type") == "backend_error":
-                    return JSONResponse(status_code=502, content=data)
-                msg = None
-                for choice in _as_list_of_dicts(data.get("choices")):
-                    message = choice.get("message")
-                    if not isinstance(message, dict):
-                        continue
-                    calls = [tc for tc in _as_list_of_dicts(message.get("tool_calls"))
-                             if _tool_fn_name(tc) in gateway_tool_names]
-                    if calls:
-                        msg = {**message, "tool_calls": calls}
-                        break
-                if msg is None:
-                    return JSONResponse(content=data)
+                outcome = await _json_chat_step(client, chat_url, payload, gateway_names, client_names)
+            if not isinstance(outcome, dict):
+                return outcome
 
             # Do backendu trafiają tylko wywołania, dla których mamy wyniki.
-            messages.append(msg)
-            for tc in msg["tool_calls"]:
+            messages.append(outcome)
+            for tc in outcome["tool_calls"]:
                 fn = tc["function"]
                 if not tc.get("id"):
                     tc["id"] = str(uuid.uuid4())

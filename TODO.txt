@@ -1,10 +1,10 @@
 LLMGateway — TODO / ustalenia / backlog
 =========================================
-Stan na 2026-12-13: HEAD bd29901, wersja w commicie 1.3.4, testy 131/131.
-Wersja 1.3.5 jest wpisana w web_gateway.py i README.md w katalogu roboczym.
-Ostatni tag i lokalna referencja origin/main wskazują v1.3.3 (e8b8c3d).
-Dostępny web_gateway.pyz nadal zawiera wersję 1.3.4.
-Działająca usługa na porcie 4000 nadal zwraca 1.3.3.
+Stan na 2026-12-13: lokalna wersja 1.3.6, testy 136/136.
+Punkt bazowy zmian oraz ostatni tag: 506ced1 (v1.3.5, origin/main).
+Lokalny web_gateway.pyz zawiera wersję 1.3.6.
+Usługa na porcie 4000 zwraca 1.3.5. Próbę nowej poprawki wykonano osobno
+z lokalnym llama.cpp, w odizolowanej instancji bramki.
 
 Zasady pracy (przyjęte w trakcie projektu):
 - Każdy fix/paczka: najpierw konkretna propozycja zmiany, akceptacja użytkownika, potem implementacja.
@@ -107,8 +107,6 @@ narzędzi. Model i backend muszą obsługiwać tool_calls.
     wykonanego żądania. Przy dołączonych narzędziach bramki zdarzenia są
     buforowane do końca kroku. Przy braku takich narzędzi lub tool_choice:none
     strumień przechodzi na bieżąco.
-[x] Obecna obsługa kroku mieszanego: bramka zapisuje własne wywołania i ich
-    wyniki. Problem wywołań klienta opisano niżej w otwartych punktach review.
 [x] Test lokalny llama.cpp z LFM3-1.7B: jedno wywołanie modelu dla zwykłej
     odpowiedzi, dwa przy użyciu search albo fetch. Model dostał rzeczywisty
     wynik wyszukiwarki i treść pobranej strony.
@@ -120,10 +118,40 @@ Poprawka SSE (bd29901, weryfikacja w review.txt):
     poprawny JSON, który nie jest obiektem. Zakończenia CRLF są zapisywane
     jako LF. Testy automatyczne: 131/131.
 
-Otwarte punkty z review.txt:
-[ ] Wybrać obsługę kroku mieszanego w streamie i bez streamu. Obecnie
-    wywołanie narzędzia klienta może zniknąć, jeśli model zgłosi je razem
-    z wywołaniem bramki i nie powtórzy go w następnym kroku.
+--------------------------------------------------------------------------------
+WERSJA 1.3.6 — wariant 4 mieszanych wywołań w SSE i JSON
+--------------------------------------------------------------------------------
+Zakres: zmiany względem 506ced1 w web_gateway.py, tests/test_helpers.py
+i README.md. Decyzja użytkownika: bramka wykonuje własne narzędzia tylko
+w kroku, w którym wszystkie wywołania należą do niej.
+
+- Krok mieszany: klient dostaje wyłącznie swoje tool_calls z oryginalnymi
+  identyfikatorami, których używa w polu tool_call_id przy odsyłaniu wyników.
+  Bramka pomija własne wywołania z tego kroku. Po otrzymaniu wyników klienta
+  model musi zgłosić nowe wywołanie narzędzia bramki, jeśli nadal go potrzebuje.
+  Bramka nie przechowuje wywołań między żądaniami.
+- SSE: filtrowanie odbywa się po złożeniu fragmentów tool_calls. Indeksy
+  pozostawionych wywołań są ciągłe w obrębie każdej odpowiedzi choice.
+  Alternatywa zawierająca wyłącznie odrzucone wywołania kończy się jako stop.
+  Zdarzenia usage, [DONE] i pola SSE, takie jak id, są zachowywane.
+- JSON stosuje tę samą decyzję o wykonaniu narzędzi. Krok z samymi narzędziami
+  klienta jest przekazywany klientowi.
+- Po review: klient otrzymuje tylko nazwy narzędzi zadeklarowane w jego
+  żądaniu. Nieznane wywołanie nie blokuje poprawnych wywołań bramki. Jeśli
+  model zwróci wyłącznie nieznane wywołania, pętla bramki zwraca 502.
+- Testy: 136/136. Regresja sprawdza SSE i JSON, zachowanie identyfikatorów,
+  ponowny krok z dwoma narzędziami bramki oraz nieznane wywołania.
+- Próba SSE na rzeczywistym LFM3-1.7B w llama.cpp: model zgłosił srv_ddg_search
+  razem z local_note. Klient otrzymał tylko local_note z oryginalnym ID.
+  Po odesłaniu jego wyniku model zgłosił nowe srv_ddg_search jako jedyne
+  wywołanie, bramka wykonała je raz i zwróciła HTTP 200. Wynik wyszukiwarki
+  był podstawiony. Próba JSON korzystała z symulowanego backendu w testach.
+
+Otwarte punkty po review:
+[ ] Przy n > 1 wybór mający wyłącznie wywołania bramki może zakończyć się
+    pustym stop, jeśli inny wybór zawiera narzędzie klienta. Klient czytający
+    tylko choices[0] może w tym przypadku dostać pustą odpowiedź. Ustalona
+    reguła dla pojedynczej odpowiedzi mieszanego kroku działa niezależnie.
 [ ] Niski priorytet: zachować znany status HTTP 4xx/5xx backendu, gdy
     odczyt ciała odpowiedzi (aread) kończy się błędem połączenia.
 

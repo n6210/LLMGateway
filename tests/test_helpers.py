@@ -397,6 +397,55 @@ def test_broken_tool_entry_does_not_500(wg):
     assert r.status_code != 500
 
 
+@pytest.mark.parametrize("status, alias, props, catalog, values, expected_calls", [
+    (200, "org/model:tag", {"chat_template": "{% if enable_thinking %}"},
+     [], [False, True], ["/props"]),
+    (200, "org/model:tag", {"chat_template_caps": {"reasoning_effort_levels": ["none", "low", "high"]}},
+     [], [False, "low", "high"], ["/props"]),
+    (200, "loaded", {"chat_template": "{% if enable_thinking %}"},
+     [{"id": "loaded", "aliases": ["org/model:tag"]}], [False, True], ["/props", "/v1/models"]),
+    (200, "loaded", {"chat_template": "{% if enable_thinking %}"},
+     [{"id": "loaded"}, {"id": "org/model:tag"}], None, ["/props", "/v1/models"] * 2),
+    (200, None, {"chat_template": "{% if enable_thinking %}"},
+     [], None, ["/props"] * 2),
+    (400, None, {"error": {"message": "model is not loaded"}},
+     [], None, ["/props"] * 2),
+])
+def test_llama_show_reads_props_without_loading_model(
+    wg, monkeypatch, status, alias, props, catalog, values, expected_calls,
+):
+    import httpx
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": catalog})
+        return httpx.Response(status, json={"model_alias": alias, **props})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(wg, "CFG", _cfg_two_backends())
+    monkeypatch.setattr(wg, "_llama_thinking_cache", wg.OrderedDict())
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+
+    with _client() as client:
+        for _ in range(2):
+            response = client.post("/api/show", json={"model": "B/org/model:tag"})
+            assert response.status_code == 200
+            data = response.json()
+            assert ("thinking" in data["capabilities"]) == (values is not None)
+            assert data.get("thinking") == ({"values": values} if values is not None else None)
+
+    assert [request.url.path for request in requests] == expected_calls
+    for request in requests:
+        assert request.url.host == "b"
+        if request.url.path == "/props":
+            assert dict(request.url.params) == {"model": "org/model:tag", "autoload": "false"}
+
+
 # --- _resolve_config_path: config niezależny od cwd -------------------------
 
 def test_resolve_config_path_env_wins(wg, monkeypatch, tmp_path):

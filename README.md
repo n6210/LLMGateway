@@ -232,9 +232,10 @@ Modele pojawią się jako `ollama/llamaL/<model>`, `ollama/llamaR/<model>`,
 Uwagi:
 
 - Myślenie (reasoning):
-  - `/api/show` dla backendów GGUF deklaruje `thinking`
-    `[false, low, high, xhigh]` (domyślnie `high`); backend Ollamy
-    przekazuje natywne metadane 1:1.
+  - `/api/show` dla backendów llama.cpp odczytuje przełącznik i poziomy
+    myślenia z `/props` z parametrem `autoload=false`. Metadane są
+    przechowywane przez 5 minut. Gdy bramka nie ma danych dla danego modelu,
+    pomija `thinking`. Dla Ollamy przekazuje natywne metadane 1:1.
   - Parametr `reasoning_effort` (format OpenAI) przechodzi przez bramę
     1:1 — zarówno serwery llama.cpp (nowsze buildy), jak i Ollama
     akceptują go natywnie. `off` wyłącza rozumowanie deterministycznie.
@@ -267,7 +268,6 @@ Uwagi:
 
     Lista `effort` decyduje, jakie poziomy pokaże `/thinking`
     (warianty `low`/`high`/`xhigh`); `toggle: true` pozwala je wyłączać.
-    Modele z samym `toggle` (bez `effort`) wariantów nie otrzymają.
 - llama.cpp z `--sleep-idle-seconds 30`: modele pozostają na liście, ale
   pierwsze żądanie po uśpieniu jest wolniejsze (wybudzenie).
 - Natywny `websearch` w opencode nie ma providera `ollama` (exa, firecrawl,

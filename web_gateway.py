@@ -9,8 +9,9 @@ import os
 import re
 import socket
 import sys
+import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1309,6 +1310,74 @@ async def ollama_tags():
     return JSONResponse(content={"models": [m for part in parts for m in part]})
 
 
+_llama_thinking_cache: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+
+
+async def _llama_props_match_model(client: httpx.AsyncClient, native: str, model: str, props: dict) -> bool:
+    alias = props.get("model_alias")
+    if not isinstance(alias, str) or not alias:
+        return False
+    if alias == model:
+        return True
+
+    # Single-model llama.cpp ignores the model query parameter on /props.
+    response = await client.get(f"{native}/v1/models")
+    response.raise_for_status()
+    payload = response.json()
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return False
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        aliases = entry.get("aliases")
+        identifiers = [entry.get("id"), *(aliases if isinstance(aliases, list) else [])]
+        if model in identifiers and alias in identifiers:
+            return True
+    return False
+
+
+async def _llama_thinking(native: str, model: str) -> dict:
+    key = (native, model)
+    cached = _llama_thinking_cache.get(key)
+    if cached is not None and cached[0] > time.monotonic():
+        return cached[1]
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(f"{native}/props", params={"model": model, "autoload": "false"})
+            response.raise_for_status()
+            props = response.json()
+            if not isinstance(props, dict) or props.get("role") == "router":
+                return {}
+            if not await _llama_props_match_model(client, native, model, props):
+                return {}
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+    caps = props.get("chat_template_caps")
+    levels = caps.get("reasoning_effort_levels") if isinstance(caps, dict) else None
+    efforts = list(dict.fromkeys(
+        level for level in levels
+        if isinstance(level, str) and level and level not in {"none", "off", "default"}
+    )) if isinstance(levels, list) else []
+    # Older builds expose the switch only in the Jinja template.
+    toggle = any(
+        isinstance(template, str) and re.search(r"\benable_thinking\b", template)
+        for template in (props.get("chat_template"), props.get("chat_template_tool_use"))
+    )
+    if isinstance(caps, dict):
+        toggle = caps.get("supports_enable_thinking", toggle) is True
+    values = ([False] if toggle or efforts else []) + (efforts or ([True] if toggle else []))
+    thinking = {"values": values} if values else {}
+
+    _llama_thinking_cache[key] = (time.monotonic() + 300, thinking)
+    _llama_thinking_cache.move_to_end(key)
+    if len(_llama_thinking_cache) > 256:
+        _llama_thinking_cache.popitem(last=False)
+    return thinking
+
+
 @app.post("/api/show")
 async def ollama_show(request: Request):
     """Obsługuje zapytania klientów Ollama o metadane wybranego modelu."""
@@ -1328,12 +1397,16 @@ async def ollama_show(request: Request):
             return _upstream_error(exc, native)
         return JSONResponse(content=_safe_json(r), status_code=r.status_code)
 
-    return JSONResponse(content={
+    thinking = await _llama_thinking(_backend_native(bcfg), target_model)
+    result = {
         "modelfile": f"FROM {target_model}",
         "details": gguf_details(target_model),
-        "capabilities": ["completion", "tools", "thinking"],
-        "thinking": {"values": [False, "low", "high", "xhigh"], "default": "high"},
-    })
+        "capabilities": ["completion", "tools"],
+    }
+    if thinking:
+        result["capabilities"].append("thinking")
+        result["thinking"] = thinking
+    return JSONResponse(content=result)
 
 
 @app.post("/api/web_search")

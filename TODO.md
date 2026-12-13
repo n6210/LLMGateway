@@ -53,3 +53,8 @@ Udokumentować w README wpis do `mcp.servers`:
 - [ ] Przy obu wartościach flagi sprawdzić, czy narzędzia czatu nadal respektują `search.enabled` i `fetch.enabled`.
 - [ ] Sprawdzić `initialize`, `tools/list` i `tools/call` dla `web_search` i `web_fetch` z atrapami wyszukiwania i pobierania. Przy domyślnej konfiguracji endpoint zwraca `404`.
 - [ ] Sprawdzić integrację na żywo. `opencode mcp list` pokazuje serwer jako `connected`, a czat faktycznie wywołuje jego narzędzia.
+
+## Na przyszłość — dostęp do bramki
+
+- [ ] Dodać wspólną regułę dostępu dla zwykłego API bramki i `/mcp/`. Gdy kontrola dostępu jest włączona, wystarcza adres z allowlisty IP albo poprawny klucz API. Udokumentować konfigurację bramki i klienta.
+- [ ] Sprawdzić dostęp z dozwolonego IP bez klucza oraz spoza allowlisty z poprawnym kluczem. Sprawdzić odmowę dla klienta spoza allowlisty z błędnym lub brakującym kluczem.

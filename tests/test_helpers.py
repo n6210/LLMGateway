@@ -665,7 +665,16 @@ def search_chat(wg, monkeypatch):
     monkeypatch.setitem(wg.CFG, "search", {"enabled": True})
 
 
-def test_stream_with_search_available_replays_single_generation(wg, monkeypatch, search_chat):
+@pytest.mark.parametrize(("extra_event", "replayed_event"), [
+    pytest.param(b"", b"", id="czysty-strumien"),
+    pytest.param(b"data: ping\n\n", b": ping\n\n", id="tekstowy-ping"),
+    pytest.param(b": ping\n\n", b": ping\n\n", id="komentarz-sse"),
+    pytest.param(b"data: {uszkodzony\n\n", b"", id="uszkodzony-json"),
+    pytest.param(b'data: {"field":"\xff"}\n\n', b"", id="uszkodzony-utf8"),
+])
+def test_stream_with_search_available_replays_single_generation(
+    wg, monkeypatch, search_chat, extra_event, replayed_event,
+):
     import httpx
 
     calls = []
@@ -673,11 +682,11 @@ def test_stream_with_search_available_replays_single_generation(wg, monkeypatch,
         _chat_event({"role": "assistant", "reasoning_content": "myślę"}),
         _chat_event({"content": "Cześć\u2028Witaj"}, "stop"),
         {"choices": [], "usage": {"completion_tokens": 2}},
-    )
+    ).encode()
 
     def handler(req):
         calls.append(json.loads(req.content))
-        return httpx.Response(200, text=stream)
+        return httpx.Response(200, content=extra_event + stream)
 
     _with_mock_httpx(wg, monkeypatch, handler)
     with _client() as client:
@@ -687,7 +696,7 @@ def test_stream_with_search_available_replays_single_generation(wg, monkeypatch,
         })
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.text == stream
+    assert response.content == replayed_event + stream
     assert len(calls) == 1
     assert calls[0]["stream"] is True
     assert calls[0]["tools"][0]["function"]["name"] == "srv_ddg_search"

@@ -1013,24 +1013,27 @@ async def _chat_sse_lines(response):
         yield bytes(pending)
 
 
-async def _chat_sse_events(response, buffer):
-    """Zachowuje pola SSE do odtworzenia i zwraca sklejone wiersze data."""
+async def _chat_sse_events(response):
+    """Zwraca całe zdarzenie SSE i sklejone wiersze data."""
+    first_line = True
+    lines: list[bytes] = []
     data: list[bytes] = []
     async for line in _chat_sse_lines(response):
-        if buffer.tell() == 0:
+        if first_line:
             line = line.removeprefix(b"\xef\xbb\xbf")
-        buffer.write(line + b"\n")
+            first_line = False
+        lines.append(line)
         if not line:
-            if data:
-                yield b"\n".join(data)
-                data.clear()
+            yield b"\n".join(lines) + b"\n", b"\n".join(data)
+            lines.clear()
+            data.clear()
         else:
             field, _, value = line.partition(b":")
             if field == b"data":
                 data.append(value.removeprefix(b" "))
-    if data:
-        buffer.write(b"\n")
-        yield b"\n".join(data)
+    if lines:
+        ending = b"\n\n" if data else b"\n"
+        yield b"\n".join(lines) + ending, b"\n".join(data)
 
 
 async def _replay_chat_stream(buffer):
@@ -1055,17 +1058,27 @@ async def _buffered_chat_step(client, url: str, payload: dict, gateway_names: se
             _active_streams.add(active_stream)
             try:
                 done = False
-                async for data in _chat_sse_events(response, buffer):
-                    if not data.strip():
+                async for wire, data in _chat_sse_events(response):
+                    data = data.strip()
+                    if not data:
+                        buffer.write(wire)
                         continue
-                    if data.strip() == b"[DONE]":
+                    if data == b"[DONE]":
+                        buffer.write(wire)
                         done = True
                         break
-                    event = json.loads(data)
+                    try:
+                        event = json.loads(data.decode("utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        # Komentarz SSE omija parser JSON po stronie klienta.
+                        if data.lower() == b"ping":
+                            buffer.write(b": ping\n\n")
+                        continue
                     if not isinstance(event, dict):
                         raise ValueError("zdarzenie SSE nie zawiera obiektu JSON")
                     if event.get("error"):
                         return JSONResponse(status_code=502, content={"error": event["error"]})
+                    buffer.write(wire)
                     for position, choice in enumerate(_as_list_of_dicts(event.get("choices"))):
                         index = choice.get("index")
                         index = index if isinstance(index, int) else position

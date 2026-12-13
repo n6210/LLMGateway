@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 from mcp.server.mcpserver import MCPServer
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from mcp.server.transport_security import TransportSecuritySettings
 
 mcp = MCPServer("LLMGateway-test")
@@ -19,13 +18,23 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 app.mount("/mcp", mcp.streamable_http_app(stateless_http=True, streamable_http_path="/", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)))
 
-H = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-with TestClient(app, raise_server_exceptions=False) as c:
-    r = c.post("/mcp/", headers=H, json={"jsonrpc":"2.0","id":1,"method":"initialize",
-        "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}})
-    print("initialize:", r.status_code, r.text[:300].replace("\n"," "))
-    r2 = c.post("/mcp/", headers=H, json={"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-    print("tools/list:", r2.status_code, r2.text[:400].replace("\n"," "))
-    r3 = c.post("/mcp/", headers=H, json={"jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"web_search","arguments":{"query":"test","max_results":3}}})
-    print("tools/call:", r3.status_code, r3.text[:400].replace("\n"," "))
+if __name__ == "__main__":
+    from fastapi.testclient import TestClient
+
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/mcp/", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "probe", "version": "0"}},
+        })
+        print("initialize:", response.status_code, response.text[:300].replace("\n", " "))
+        response = client.post("/mcp/", headers=headers, json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+        })
+        print("tools/list:", response.status_code, response.text[:400].replace("\n", " "))
+        response = client.post("/mcp/", headers=headers, json={
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "web_search", "arguments": {"query": "test", "max_results": 3}},
+        })
+        print("tools/call:", response.status_code, response.text[:400].replace("\n", " "))

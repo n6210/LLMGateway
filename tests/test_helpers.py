@@ -446,6 +446,65 @@ def test_llama_show_reads_props_without_loading_model(
             assert dict(request.url.params) == {"model": "org/model:tag", "autoload": "false"}
 
 
+@pytest.mark.parametrize("model_filter", [None, "org/*"])
+def test_openrouter_discovery_and_chat(wg, monkeypatch, model_filter):
+    import httpx
+
+    cfg = {"type": "openrouter"}
+    if model_filter is not None:
+        cfg["model_filter"] = model_filter
+    monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {"openrouter": cfg}})
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-token")
+    free_model = "org/model:free"
+    paid_model = "org/model"
+    requests = []
+    metadata = {
+        "id": free_model,
+        "context_length": 8192,
+        "supported_parameters": ["tools"],
+        "architecture": {"input_modalities": ["text", "image"]},
+    }
+
+    def handle(request):
+        requests.append(request)
+        assert request.url.host == "openrouter.ai"
+        assert request.headers["authorization"] == "Bearer test-token"
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json={"data": [metadata, {"id": paid_model}]})
+        if request.url.path == f"/api/v1/model/{free_model}":
+            return httpx.Response(200, json={"data": metadata})
+        assert request.url.path == "/api/v1/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["model"] == free_model
+        if payload["stream"]:
+            return httpx.Response(200, content=b"data: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+
+    models = [f"openrouter/{free_model}"]
+    if model_filter is not None:
+        models.append(f"openrouter/{paid_model}")
+    with _client() as client:
+        assert [entry["id"] for entry in client.get("/v1/models").json()["data"]] == models
+        assert [entry["model"] for entry in client.get("/api/tags").json()["models"]] == models
+        show = client.post("/api/show", json={"model": models[0]})
+        assert show.json()["capabilities"] == ["completion", "tools", "vision"]
+        assert show.json()["model_info"]["openrouter.context_length"] == 8192
+        chat = {"model": models[0], "messages": [{"role": "user", "content": "Hi"}]}
+        reply = client.post("/v1/chat/completions", json=chat, headers={"Authorization": "Bearer client-token"})
+        assert reply.json()["choices"][0]["message"]["content"] == "OK"
+        sse = client.post("/v1/chat/completions", json={**chat, "stream": True})
+        assert sse.status_code == 200 and "data: [DONE]" in sse.text
+        if model_filter is None:
+            assert client.post("/v1/chat/completions", json={**chat, "model": f"openrouter/{paid_model}"}).status_code == 404
+            assert client.post("/v1/chat/completions", json={**chat, "models": [paid_model]}).status_code == 404
+    assert len(requests) == 5
+
+
 # --- _resolve_config_path: config niezależny od cwd -------------------------
 
 def test_resolve_config_path_env_wins(wg, monkeypatch, tmp_path):

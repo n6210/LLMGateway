@@ -37,6 +37,12 @@ backends:
     prefix: "ollama/"        # OPCJONALNY (jak wyżej); podaj tylko, gdy chcesz inny niż klucz
     enabled: true
     # webui: true             # (Ollama nie ma tego web UI — zostaw wyłączone)
+  openrouter:
+    type: "openrouter"
+    enabled: false                 # ustaw true po skonfigurowaniu klucza
+    api_key: ""                    # opcjonalnie ustaw zmienną OPENROUTER_API_KEY
+    model_filter: "*:free"         # wzorzec ID, np. "qwen/*:free"
+    # base_url: "https://openrouter.ai/api/v1"
 
 search:
   enabled: true

@@ -1,8 +1,8 @@
-# LLMProxy — bramka OpenAI/Ollama dla llama.cpp i Ollama
+# LLMProxy — bramka dla llama.cpp, Ollamy i OpenRoutera
 
 **Wersja: 1.3.7** · [github.com/n6210/LLMGateway](https://github.com/n6210/LLMGateway)
 
-Jedno API, wielu backendów. Bramka (FastAPI) agreguje serwery **llama.cpp** i **Ollama**
+Jedno API, wielu backendów. Bramka (FastAPI) agreguje **llama.cpp**, **Ollamę** i **OpenRoutera**
 pod jeden adres i wystawia je jako:
 
 - **OpenAI-compatible** (`/v1/models`, `/v1/chat/completions`) — dla klientów OpenAI SDK, opencode itp.,
@@ -274,6 +274,29 @@ Uwagi:
   parallel, tavily, tinyfish). Bramkowy `/api/web_search` mogą użyć
   inni klienci (SDK Ollamy, własne narzędzia) lub plugin
   `opencode-ollama-websearch`.
+
+## OpenRouter
+
+Wpisz klucz jako `api_key` w lokalnym `config.yaml`. Dodaj backend pod
+istniejącą sekcją `backends`.
+
+```yaml
+  openrouter:
+    type: "openrouter"
+    enabled: true
+    api_key: "TWÓJ_KLUCZ_OPENROUTER"
+    model_filter: "*:free"
+```
+
+Modele pojawią się w `/v1/models` i `/api/tags` pod identyfikatorami
+`openrouter/<dostawca>/<model>:free`. Tego ID użyj w `/v1/chat/completions`.
+Klucz jest przekazywany przez bramkę do OpenRoutera. Jeśli `api_key` jest
+puste, bramka sprawdza zmienną środowiskową `OPENROUTER_API_KEY`.
+
+`model_filter` to wzorzec glob dopasowywany do ID z OpenRoutera. Domyślne
+`*:free` wybiera warianty kończące się na `:free`. Przykładowe
+`qwen/*:free` ogranicza wynik do Qwen, a `*` dopuszcza wszystkie modele,
+w tym płatne. Filtr obowiązuje też przy wywołaniu czatu.
 
 ## Web UI llama.cpp
 

@@ -14,6 +14,7 @@ import uuid
 from collections import OrderedDict, defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 
@@ -25,7 +26,7 @@ from ddgs import DDGS
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -90,6 +91,27 @@ def _backend_prefix(bname: str, bcfg: dict) -> str:
     return prefix + "/" if prefix else ""
 
 
+def _backend_base_url(bcfg: dict) -> str | None:
+    default = "https://openrouter.ai/api/v1" if bcfg.get("type") == "openrouter" else None
+    return bcfg.get("base_url", default)
+
+
+def _openrouter_headers(bcfg: dict) -> dict:
+    key = bcfg.get("api_key") or os.getenv("OPENROUTER_API_KEY", "")
+    if not key.strip():
+        raise HTTPException(status_code=503, detail="Brak klucza API OpenRouter")
+    return {"Authorization": f"Bearer {key.strip()}"}
+
+
+def _backend_model_matches(bcfg: dict, model: str) -> bool:
+    return bcfg.get("type") != "openrouter" or fnmatchcase(model, bcfg.get("model_filter", "*:free"))
+
+
+def _require_openrouter_model(bcfg: dict, model: str) -> None:
+    if not _backend_model_matches(bcfg, model):
+        raise HTTPException(status_code=404, detail="Model poza filtrem OpenRouter")
+
+
 def _validate_config() -> list[str]:
     """Zbiera problemy z configem (brakujące/nieprawidłowe pola) zamiast pozwalać
     im wybuchnąć surowym KeyError/tracebackem przy pierwszym żądaniu."""
@@ -101,14 +123,20 @@ def _validate_config() -> list[str]:
             if not isinstance(bcfg, dict):
                 problems.append(f"backend '{bname}': wpis musi być słownikiem")
                 continue
-            base = bcfg.get("base_url")
+            base = _backend_base_url(bcfg)
             if not base or not isinstance(base, str):
                 problems.append(f"backend '{bname}': wymagane 'base_url' (string)")
             elif not base.startswith(("http://", "https://")):
                 problems.append(f"backend '{bname}': 'base_url' musi zaczynać się od http:// lub https://")
             btype = bcfg.get("type", "openai")
-            if btype not in ("openai", "ollama"):
-                problems.append(f"backend '{bname}': 'type' musi być 'openai' lub 'ollama' (jest: {btype!r})")
+            if btype not in ("openai", "ollama", "openrouter"):
+                problems.append(f"backend '{bname}': 'type' musi być 'openai', 'ollama' lub 'openrouter' (jest: {btype!r})")
+            if btype == "openrouter":
+                if not isinstance(bcfg.get("api_key", ""), str):
+                    problems.append(f"backend '{bname}': 'api_key' musi być stringiem")
+                pattern = bcfg.get("model_filter", "*:free")
+                if not isinstance(pattern, str) or not pattern.strip():
+                    problems.append(f"backend '{bname}': 'model_filter' musi być niepustym stringiem")
             if bcfg.get("prefix") is not None and not isinstance(bcfg.get("prefix"), str):
                 problems.append(f"backend '{bname}': 'prefix' musi być stringiem")
             if "enabled" in bcfg and not isinstance(bcfg["enabled"], bool):
@@ -319,7 +347,7 @@ def _find_webui_backend(name: str) -> str | None:
     backendach. Klucz configu ma pierwszeństwo. Wyłączone backendy (`enabled: false`)
     są pomijane — nie można ich proxy'ować przez web UI.
     """
-    backends = active_backends()
+    backends = {name: cfg for name, cfg in active_backends().items() if cfg.get("type") != "openrouter"}
     if name in backends and backends[name].get("webui"):
         return name
     for bname, bcfg in backends.items():
@@ -403,6 +431,10 @@ def gguf_details(model_name: str) -> dict:
     }
 
 
+def _openrouter_model_details() -> dict:
+    return {"family": "openrouter", "format": "", "parameter_size": "", "quantization_level": ""}
+
+
 def active_backends() -> dict:
     """Backendy z `enabled != false` (domyślnie włączony)."""
     return {n: c for n, c in CFG.get("backends", {}).items() if c.get("enabled", True)}
@@ -450,7 +482,7 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
         prefix = _backend_prefix(bname, bcfg)
         if prefix and model_name.startswith(prefix):
             if best is None or len(prefix) > len(_backend_prefix(best[0], backends[best[0]])):
-                best = (bname, bcfg["base_url"].rstrip("/"), model_name[len(prefix):])
+                best = (bname, _backend_base_url(bcfg).rstrip("/"), model_name[len(prefix):])
     if best is not None:
         return best
     if not backends:
@@ -462,7 +494,7 @@ def resolve_backend(model_name: str) -> tuple[str, str, str]:
     if len(backends) > 1:
         prefixes = ", ".join(_backend_prefix(n, c) for n, c in backends.items())
         _warn_no_prefix(model_name, first_name, prefixes)
-    return first_name, first_cfg["base_url"].rstrip("/"), model_name
+    return first_name, _backend_base_url(first_cfg).rstrip("/"), model_name
 
 
 def build_builtin_tools() -> list[dict]:
@@ -927,7 +959,7 @@ def _gen_timeout() -> httpx.Timeout:
     return httpx.Timeout(read, connect=30.0, write=60.0, pool=60.0)
 
 
-async def open_stream_response(url: str, payload: dict):
+async def open_stream_response(url: str, payload: dict, *, headers: dict | None = None):
     """Otwiera streamujący request do backendu i zwraca odpowiedź z WŁAŚCIWYM
     statusem: 4xx/5xx backendu → `JSONResponse` z tym kodem (a nie 200 + JSON
     w SSE), 200 → `StreamingResponse` SSE. Klient/`resp` zamykane w `finally`.
@@ -935,7 +967,7 @@ async def open_stream_response(url: str, payload: dict):
     `StreamingResponse` ustawia status z góry; bez tego sprawdzenia błąd backendu
     na finalnym streamującym żądaniu wyglądałby dla klienta jak sukces (HTTP 200).
     """
-    client = httpx.AsyncClient()
+    client = httpx.AsyncClient(headers=headers) if headers else httpx.AsyncClient()
     try:
         req = client.build_request("POST", url, json=payload, timeout=_gen_timeout())
         resp = await client.send(req, stream=True)
@@ -1236,6 +1268,21 @@ async def version():
     return JSONResponse(content={"version": __version__, "name": "LLMGateway"})
 
 
+async def _openai_backend_models(client, bcfg: dict) -> list[dict]:
+    url = f"{_backend_base_url(bcfg).rstrip('/')}/models"
+    if bcfg.get("type") == "openrouter":
+        response = await client.get(url, headers=_openrouter_headers(bcfg))
+        response.raise_for_status()
+    else:
+        response = await client.get(url)
+    payload = response.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return [
+        model for model in _as_list_of_dicts(data)
+        if isinstance(model.get("id"), str) and model["id"] and _backend_model_matches(bcfg, model["id"])
+    ]
+
+
 @app.get("/v1/models")
 async def openai_models():
     """Zwraca połączoną listę modeli z llama.cpp (:9931) i Ollama (:11434) w formacie OpenAI."""
@@ -1243,12 +1290,7 @@ async def openai_models():
         prefix = _backend_prefix(bname, bcfg)
         out = []
         try:
-            r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
-            payload = r.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            for m in data or []:
-                if not (isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]):
-                    continue  # jeden zły wpis nie ucina reszty listy backendu
+            for m in await _openai_backend_models(client, bcfg):
                 out.append({**m, "id": f"{prefix}{m['id']}", "owned_by": bname})
         except Exception as exc:
             _warn_unreachable(bname, "/v1/models", exc)
@@ -1277,12 +1319,7 @@ async def ollama_tags():
                     prefixed = f"{prefix}{m['name']}"
                     out.append({**m, "name": prefixed, "model": prefixed})
             else:
-                r = await client.get(f"{bcfg['base_url'].rstrip('/')}/models")
-                payload = r.json()
-                data = payload.get("data") if isinstance(payload, dict) else None
-                for m in data or []:
-                    if not (isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]):
-                        continue
+                for m in await _openai_backend_models(client, bcfg):
                     prefixed = f"{prefix}{m['id']}"
                     try:
                         created = float(m.get("created") or 0)
@@ -1298,7 +1335,7 @@ async def ollama_tags():
                         "modified_at": modified.isoformat().replace("+00:00", "Z"),
                         "size": m.get("parameters_size") or 0,
                         "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
-                        "details": gguf_details(prefixed),
+                        "details": _openrouter_model_details() if bcfg.get("type") == "openrouter" else gguf_details(prefixed),
                     })
         except Exception as exc:
             _warn_unreachable(bname, "/api/tags", exc)
@@ -1385,7 +1422,7 @@ async def ollama_show(request: Request):
     raw_model = body.get("name") or body.get("model") or ""
     if not isinstance(raw_model, str) or not raw_model:
         raise HTTPException(status_code=400, detail="Pole 'name'/'model' musi być niepustym stringiem")
-    bname, _, target_model = resolve_backend(raw_model)
+    bname, base_url, target_model = resolve_backend(raw_model)
     bcfg = CFG["backends"].get(bname, {})
 
     if bcfg.get("type") == "ollama":
@@ -1396,6 +1433,38 @@ async def ollama_show(request: Request):
         except httpx.HTTPError as exc:
             return _upstream_error(exc, native)
         return JSONResponse(content=_safe_json(r), status_code=r.status_code)
+
+    if bcfg.get("type") == "openrouter":
+        _require_openrouter_model(bcfg, target_model)
+        url = f"{base_url}/model/{quote(target_model, safe='/')}"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(url, headers=_openrouter_headers(bcfg))
+                response.raise_for_status()
+                metadata = _safe_json(response).get("data")
+        except httpx.HTTPStatusError as exc:
+            return JSONResponse(content=_safe_json(exc.response), status_code=exc.response.status_code)
+        except httpx.HTTPError as exc:
+            return _upstream_error(exc, url)
+        if not isinstance(metadata, dict):
+            return _upstream_error(ValueError("brak metadanych modelu"), url)
+
+        supported = metadata.get("supported_parameters")
+        supported = supported if isinstance(supported, list) else []
+        architecture = metadata.get("architecture")
+        inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+        capabilities = ["completion"]
+        if "tools" in supported:
+            capabilities.append("tools")
+        if isinstance(inputs, list) and "image" in inputs:
+            capabilities.append("vision")
+        if "reasoning" in supported or "include_reasoning" in supported:
+            capabilities.append("thinking")
+        return JSONResponse(content={
+            "details": _openrouter_model_details(),
+            "capabilities": capabilities,
+            "model_info": {"openrouter.context_length": metadata.get("context_length")},
+        })
 
     thinking = await _llama_thinking(_backend_native(bcfg), target_model)
     result = {
@@ -1466,9 +1535,19 @@ async def chat_completions(request: Request):
     if not isinstance(raw_model, str) or not raw_model:
         raise HTTPException(status_code=400, detail="Pole 'model' musi być niepustym stringiem")
 
-    _, base_url, target_model = resolve_backend(raw_model)
+    bname, base_url, target_model = resolve_backend(raw_model)
     chat_url = f"{base_url}/chat/completions"
     max_iter = CFG["server"].get("max_tool_iterations", 6)
+    bcfg = CFG["backends"][bname]
+    headers = None
+    if bcfg.get("type") == "openrouter":
+        _require_openrouter_model(bcfg, target_model)
+        fallback_models = body.get("models", [])
+        if not isinstance(fallback_models, list) or any(not isinstance(model, str) for model in fallback_models):
+            raise HTTPException(status_code=400, detail="Pole 'models' musi być listą nazw modeli")
+        for model in fallback_models:
+            _require_openrouter_model(bcfg, model)
+        headers = _openrouter_headers(bcfg)
 
     # Uwaga: `reasoning_effort` przechodzi 1:1 — serwery llama.cpp (nowsze buildy)
     # akceptują go natywnie (wartości zależą od szablonu chat, np. low/high/xhigh/off),
@@ -1483,9 +1562,9 @@ async def chat_completions(request: Request):
                "tools": client_tools + injected_tools, "stream": want_stream}
 
     if want_stream and (not gateway_tool_names or body.get("tool_choice") == "none"):
-        return await open_stream_response(chat_url, payload)
+        return await open_stream_response(chat_url, payload, headers=headers)
     if not want_stream:
-        return await _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter)
+        return await _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter, headers=headers)
 
     # Przed odesłaniem nagłówków SSE StreamingResponse nie nasłuchuje jeszcze
     # rozłączenia. Przerwij w tym czasie generację i zamknij upstream.
@@ -1495,7 +1574,7 @@ async def chat_completions(request: Request):
         generation.cancel()
 
     generation = asyncio.create_task(
-        _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter)
+        _chat_with_tools(chat_url, payload, gateway_tool_names, client_tool_names, max_iter, headers=headers)
     )
     disconnect = asyncio.create_task(cancel_on_disconnect(generation))
     try:
@@ -1555,9 +1634,10 @@ async def _json_chat_step(client, url: str, payload: dict, gateway_names: set[st
 
 async def _chat_with_tools(
     chat_url: str, payload: dict, gateway_names: set[str], client_names: set[str], max_iter: int,
+    *, headers: dict | None = None,
 ):
     messages = payload["messages"]
-    client = httpx.AsyncClient()
+    client = httpx.AsyncClient(headers=headers) if headers else httpx.AsyncClient()
     try:
         for step in range(1, max_iter + 1):
             if payload["stream"]:

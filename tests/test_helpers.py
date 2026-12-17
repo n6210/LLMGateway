@@ -455,6 +455,8 @@ def test_openrouter_discovery_and_chat(wg, monkeypatch, model_filter):
         cfg["model_filter"] = model_filter
     monkeypatch.setattr(wg, "CFG", {"server": {}, "backends": {"openrouter": cfg}})
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-token")
+    monkeypatch.setattr(wg, "_openrouter_models_cache", {})
+    monkeypatch.setattr(wg, "_openrouter_models_locks", {})
     free_model = "org/model:free"
     paid_model = "org/model"
     requests = []
@@ -502,7 +504,54 @@ def test_openrouter_discovery_and_chat(wg, monkeypatch, model_filter):
         if model_filter is None:
             assert client.post("/v1/chat/completions", json={**chat, "model": f"openrouter/{paid_model}"}).status_code == 404
             assert client.post("/v1/chat/completions", json={**chat, "models": [paid_model]}).status_code == 404
-    assert len(requests) == 5
+    assert len(requests) == 4
+
+
+@pytest.mark.parametrize("ttl", [0, 60])
+def test_openrouter_models_cache_refresh(wg, monkeypatch, ttl):
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+
+    cfg = {"type": "openrouter", "api_key": "test-token", "models_cache_ttl": ttl}
+    monkeypatch.setattr(wg, "_openrouter_models_cache", {})
+    monkeypatch.setattr(wg, "_openrouter_models_locks", {})
+    now = 0
+    monkeypatch.setattr(wg, "time", SimpleNamespace(monotonic=lambda: now))
+    calls = 0
+    status = 200
+    model = "org/first:free"
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, json={"data": [{"id": model}]})
+
+    async def verify():
+        nonlocal now, status, model
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            assert await wg._openai_backend_models(client, cfg) == [{"id": "org/first:free"}]
+            model = "org/second:free"
+            now = 59
+            if ttl == 0:
+                assert await wg._openai_backend_models(client, cfg) == [{"id": model}]
+                assert calls == 2
+                return
+
+            assert await wg._openai_backend_models(client, cfg) == [{"id": "org/first:free"}]
+            assert calls == 1
+            now = 60
+            status = 503
+            assert await wg._openai_backend_models(client, cfg) == [{"id": "org/first:free"}]
+            assert await wg._openai_backend_models(client, cfg) == [{"id": "org/first:free"}]
+            assert calls == 2
+            now = 120
+            status = 200
+            assert await wg._openai_backend_models(client, cfg) == [{"id": model}]
+            assert calls == 3
+
+    asyncio.run(verify())
 
 
 # --- _resolve_config_path: config niezależny od cwd -------------------------

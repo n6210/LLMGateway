@@ -286,6 +286,7 @@ istniejącą sekcją `backends`.
     enabled: true
     api_key: "TWÓJ_KLUCZ_OPENROUTER"
     model_filter: "*:free"
+    models_cache_ttl: 300
 ```
 
 Modele pojawią się w `/v1/models` i `/api/tags` pod identyfikatorami
@@ -297,6 +298,12 @@ puste, bramka sprawdza zmienną środowiskową `OPENROUTER_API_KEY`.
 `*:free` wybiera warianty kończące się na `:free`. Przykładowe
 `qwen/*:free` ogranicza wynik do Qwen, a `*` dopuszcza wszystkie modele,
 w tym płatne. Filtr obowiązuje też przy wywołaniu czatu.
+
+`models_cache_ttl` określa, przez ile sekund `/v1/models` i `/api/tags`
+korzystają z tej samej listy modeli OpenRoutera. Domyślna wartość to `300`.
+Pierwsze żądanie po upływie tego czasu odświeża listę. Przy chwilowym błędzie
+OpenRoutera bramka zwraca ostatnią udaną listę i ponawia próbę po kolejnym
+interwale. Ustaw `0`, aby odpytywać OpenRouter przy każdym żądaniu o listę.
 
 ## Web UI llama.cpp
 

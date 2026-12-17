@@ -42,6 +42,7 @@ backends:
     enabled: false                 # ustaw true po skonfigurowaniu klucza
     api_key: ""                    # opcjonalnie ustaw zmienną OPENROUTER_API_KEY
     model_filter: "*:free"         # wzorzec ID, np. "qwen/*:free"
+    models_cache_ttl: 300          # sekundy, 0 oznacza odpytywanie przy każdym żądaniu
     # base_url: "https://openrouter.ai/api/v1"
 
 search:

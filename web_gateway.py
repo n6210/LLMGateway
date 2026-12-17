@@ -91,6 +91,9 @@ def _backend_prefix(bname: str, bcfg: dict) -> str:
     return prefix + "/" if prefix else ""
 
 
+_OPENROUTER_MODELS_CACHE_TTL = 300
+
+
 def _backend_base_url(bcfg: dict) -> str | None:
     default = "https://openrouter.ai/api/v1" if bcfg.get("type") == "openrouter" else None
     return bcfg.get("base_url", default)
@@ -137,6 +140,9 @@ def _validate_config() -> list[str]:
                 pattern = bcfg.get("model_filter", "*:free")
                 if not isinstance(pattern, str) or not pattern.strip():
                     problems.append(f"backend '{bname}': 'model_filter' musi być niepustym stringiem")
+                ttl = bcfg.get("models_cache_ttl", _OPENROUTER_MODELS_CACHE_TTL)
+                if type(ttl) is not int or ttl < 0:
+                    problems.append(f"backend '{bname}': 'models_cache_ttl' musi być liczbą całkowitą ≥ 0")
             if bcfg.get("prefix") is not None and not isinstance(bcfg.get("prefix"), str):
                 problems.append(f"backend '{bname}': 'prefix' musi być stringiem")
             if "enabled" in bcfg and not isinstance(bcfg["enabled"], bool):
@@ -1268,15 +1274,54 @@ async def version():
     return JSONResponse(content={"version": __version__, "name": "LLMGateway"})
 
 
+_openrouter_models_cache: dict[tuple[str, bytes], tuple[float, list[dict]]] = {}
+_openrouter_models_locks: dict[tuple[str, bytes], asyncio.Lock] = {}
+
+
+async def _fetch_openrouter_models(client, url: str, headers: dict) -> list[dict]:
+    response = await client.get(url, headers=headers)
+    response.raise_for_status()
+    payload = response.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("Brak listy modeli w odpowiedzi OpenRoutera")
+    return _as_list_of_dicts(data)
+
+
+async def _openrouter_models(client, url: str, bcfg: dict) -> list[dict]:
+    headers = _openrouter_headers(bcfg)
+    ttl = bcfg.get("models_cache_ttl", _OPENROUTER_MODELS_CACHE_TTL)
+    if ttl == 0:
+        return await _fetch_openrouter_models(client, url, headers)
+
+    key = (url, hashlib.sha256(headers["Authorization"].encode()).digest())
+    lock = _openrouter_models_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _openrouter_models_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+        try:
+            models = await _fetch_openrouter_models(client, url, headers)
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+                _openrouter_models_cache.pop(key, None)
+                raise
+            if cached is None:
+                raise
+            _warn_unreachable("openrouter", "/models", exc)
+            models = cached[1]
+        _openrouter_models_cache[key] = (time.monotonic(), models)
+        return models
+
+
 async def _openai_backend_models(client, bcfg: dict) -> list[dict]:
     url = f"{_backend_base_url(bcfg).rstrip('/')}/models"
     if bcfg.get("type") == "openrouter":
-        response = await client.get(url, headers=_openrouter_headers(bcfg))
-        response.raise_for_status()
+        data = await _openrouter_models(client, url, bcfg)
     else:
         response = await client.get(url)
-    payload = response.json()
-    data = payload.get("data") if isinstance(payload, dict) else None
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
     return [
         model for model in _as_list_of_dicts(data)
         if isinstance(model.get("id"), str) and model["id"] and _backend_model_matches(bcfg, model["id"])

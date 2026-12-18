@@ -2,8 +2,36 @@
 
 import ipaddress
 import json
+import logging
 
 import pytest
+
+
+@pytest.mark.parametrize("logger_name", ["httpx", "uvicorn.access"])
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+@pytest.mark.parametrize("path, status, quiet", [
+    ("/props?model=org%2Fmodel&autoload=false", 400, True),
+    ("/props?autoload=false", 200, False),
+    ("/props?autoload=true", 400, False),
+    ("/models?autoload=false", 400, False),
+])
+def test_props_probe_log_level(wg, logger_name, level, path, status, quiet):
+    logger = logging.getLogger(logger_name)
+    if logger_name == "httpx":
+        message = 'HTTP Request: %s %s "%s %d %s"'
+        args = ("GET", f"http://backend{path}", "HTTP/1.1", status, "response")
+    else:
+        message = '%s - "%s %s HTTP/%s" %d'
+        args = ("127.0.0.1:1234", "GET", f"/ui/llama{path}", "1.1", status)
+    record = logger.makeRecord(logger_name, logging.INFO, __file__, 1, message, args, None)
+
+    original_level = logger.level
+    try:
+        logger.setLevel(level)
+        assert bool(logger.filter(record)) == (not quiet or level == logging.DEBUG)
+    finally:
+        logger.setLevel(original_level)
+    assert record.levelno == (logging.DEBUG if quiet else logging.INFO)
 
 
 # --- _backend_prefix --------------------------------------------------------

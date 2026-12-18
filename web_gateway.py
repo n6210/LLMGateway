@@ -26,13 +26,45 @@ from ddgs import DDGS
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("web_gateway")
+
+
+class _PropsProbeLogFilter(logging.Filter):
+    """Keep rejected, non-autoloading metadata probes out of INFO logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO or not isinstance(record.args, tuple) or len(record.args) != 5:
+            return True
+
+        if record.name == "httpx" and record.msg == 'HTTP Request: %s %s "%s %d %s"':
+            method, target, _, status, _ = record.args
+        elif record.name == "uvicorn.access" and record.msg == '%s - "%s %s HTTP/%s" %d':
+            _, method, target, _, status = record.args
+        else:
+            return True
+
+        if method != "GET" or status != 400:
+            return True
+        path, _, query = str(target).partition("?")
+        if not path.endswith("/props") or parse_qs(query, keep_blank_values=True).get("autoload") != ["false"]:
+            return True
+
+        record.levelno = logging.DEBUG
+        record.levelname = "DEBUG"
+        # Logger level was already checked when the record was still INFO.
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
+_props_probe_log_filter = _PropsProbeLogFilter()
+for _logger_name in ("httpx", "uvicorn.access"):
+    logging.getLogger(_logger_name).addFilter(_props_probe_log_filter)
+
 
 __version__ = "1.3.7"
 

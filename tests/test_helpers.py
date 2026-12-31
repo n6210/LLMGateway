@@ -427,17 +427,18 @@ def test_broken_tool_entry_does_not_500(wg):
 
 @pytest.mark.parametrize("status, alias, props, catalog, values, expected_calls", [
     (200, "org/model:tag", {"chat_template": "{% if enable_thinking %}"},
-     [], [False, True], ["/props"]),
+     [], [False, True], ["/props", "/v1/models", "/v1/models"]),
     (200, "org/model:tag", {"chat_template_caps": {"reasoning_effort_levels": ["none", "low", "high"]}},
-     [], [False, "low", "high"], ["/props"]),
+     [], [False, "low", "high"], ["/props", "/v1/models", "/v1/models"]),
     (200, "loaded", {"chat_template": "{% if enable_thinking %}"},
-     [{"id": "loaded", "aliases": ["org/model:tag"]}], [False, True], ["/props", "/v1/models"]),
+     [{"id": "loaded", "aliases": ["org/model:tag"]}], [False, True],
+     ["/props", "/v1/models", "/v1/models", "/v1/models"]),
     (200, "loaded", {"chat_template": "{% if enable_thinking %}"},
-     [{"id": "loaded"}, {"id": "org/model:tag"}], None, ["/props", "/v1/models"] * 2),
+     [{"id": "loaded"}, {"id": "org/model:tag"}], None, ["/props", "/v1/models", "/v1/models"] * 2),
     (200, None, {"chat_template": "{% if enable_thinking %}"},
-     [], None, ["/props"] * 2),
+     [], None, ["/props", "/v1/models"] * 2),
     (400, None, {"error": {"message": "model is not loaded"}},
-     [], None, ["/props"] * 2),
+     [], None, ["/props", "/v1/models"] * 2),
 ])
 def test_llama_show_reads_props_without_loading_model(
     wg, monkeypatch, status, alias, props, catalog, values, expected_calls,

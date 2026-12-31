@@ -231,6 +231,11 @@ Modele pojawią się jako `ollama/llamaL/<model>`, `ollama/llamaR/<model>`,
 
 Uwagi:
 
+- Obrazy: `/api/show` zgłasza `vision` dla modeli llama.cpp, których
+  metadane `/v1/models` zawierają `image` w `architecture.input_modalities`.
+  Jeśli metadane są niedostępne, bramka nie zakłada obsługi obrazów.
+  Zmiana możliwości modelu zmienia `digest` w `/api/tags`, aby opencode
+  ponownie pobrał `/api/show`.
 - Myślenie (reasoning):
   - `/api/show` dla backendów llama.cpp odczytuje przełącznik i poziomy
     myślenia z `/props` z parametrem `autoload=false`. Metadane są

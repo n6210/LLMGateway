@@ -1360,6 +1360,28 @@ async def _openai_backend_models(client, bcfg: dict) -> list[dict]:
     ]
 
 
+def _model_has_vision(model: dict) -> bool:
+    architecture = model.get("architecture")
+    inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+    return isinstance(inputs, list) and "image" in inputs
+
+
+async def _llama_vision(bcfg: dict, target_model: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            models = await _openai_backend_models(client, bcfg)
+    except (httpx.HTTPError, ValueError):
+        return False
+    exact = [model for model in models if model["id"] == target_model]
+    if exact:
+        return _model_has_vision(exact[0])
+    aliases = [
+        model for model in models
+        if isinstance(model.get("aliases"), list) and target_model in model["aliases"]
+    ]
+    return len(aliases) == 1 and _model_has_vision(aliases[0])
+
+
 @app.get("/v1/models")
 async def openai_models():
     """Zwraca połączoną listę modeli z llama.cpp (:9931) i Ollama (:11434) w formacie OpenAI."""
@@ -1398,6 +1420,11 @@ async def ollama_tags():
             else:
                 for m in await _openai_backend_models(client, bcfg):
                     prefixed = f"{prefix}{m['id']}"
+                    digest_source = m["id"]
+                    if bcfg.get("type") != "openrouter":
+                        # OpenCode caches /api/show by digest. Bump the synthetic
+                        # digest when vision metadata changes, including after upgrade.
+                        digest_source = f"ollama-discovery-v2\0{m['id']}\0{int(_model_has_vision(m))}"
                     try:
                         created = float(m.get("created") or 0)
                     except (TypeError, ValueError):
@@ -1411,7 +1438,7 @@ async def ollama_tags():
                         "model": prefixed,
                         "modified_at": modified.isoformat().replace("+00:00", "Z"),
                         "size": m.get("parameters_size") or 0,
-                        "digest": "sha256:" + hashlib.sha256(m["id"].encode()).hexdigest(),
+                        "digest": "sha256:" + hashlib.sha256(digest_source.encode()).hexdigest(),
                         "details": _openrouter_model_details() if bcfg.get("type") == "openrouter" else gguf_details(prefixed),
                     })
         except Exception as exc:
@@ -1549,6 +1576,8 @@ async def ollama_show(request: Request):
         "details": gguf_details(target_model),
         "capabilities": ["completion", "tools"],
     }
+    if await _llama_vision(bcfg, target_model):
+        result["capabilities"].append("vision")
     if thinking:
         result["capabilities"].append("thinking")
         result["thinking"] = thinking
